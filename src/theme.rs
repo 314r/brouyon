@@ -4,9 +4,9 @@ use rune::{
     Color,
     color::{srgb_decode, srgb_encode},
 };
-use std::{fmt, fs, path::Path};
+use std::{fmt, fs, path::Path, sync::OnceLock};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Appearance {
     Light,
     #[default]
@@ -40,26 +40,25 @@ impl Corners {
             full: 9999.0,
         }
     }
+
+    pub fn bits(self) -> [u32; 3] {
+        [self.sm.to_bits(), self.md.to_bits(), self.full.to_bits()]
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub struct Theme {
-    pub name: String,
     pub appearance: Appearance,
     pub background: Color,
-    pub surface: Color,
-    pub inset: Color,
     pub foreground: Color,
     pub secondary: Color,
     pub bright: Color,
     pub accent: Color,
     pub on_accent: Color,
-    pub selection: Color,
     pub border: Color,
     pub danger: Color,
     pub warning: Color,
     pub success: Color,
-    pub mono_font: String,
 }
 
 #[derive(Debug)]
@@ -87,45 +86,37 @@ pub fn rgb_hex(value: u32) -> Color {
 
 impl Theme {
     pub fn tokyo_night() -> Self {
-        Self {
-            name: "Tokyo Night".into(),
+        static PALETTE: OnceLock<Theme> = OnceLock::new();
+        *PALETTE.get_or_init(|| Self {
             appearance: Appearance::Dark,
             background: rgb_hex(0x1a1b26),
-            surface: rgb_hex(0x24283b),
-            inset: rgb_hex(0x13141c),
             foreground: rgb_hex(0xa9b1d6),
             secondary: rgb_hex(0xa9b1d6),
             bright: rgb_hex(0xc0caf5),
             accent: rgb_hex(0x7aa2f7),
             on_accent: rgb_hex(0x13141c),
-            selection: rgb_hex(0x292e42),
             border: rgb_hex(0x414868),
             danger: rgb_hex(0xf7768e),
             warning: rgb_hex(0xe0af68),
             success: rgb_hex(0x9ece6a),
-            mono_font: default_mono_font(),
-        }
+        })
     }
 
     pub fn flexoki_light() -> Self {
-        Self {
-            name: "Flexoki Light".into(),
+        static PALETTE: OnceLock<Theme> = OnceLock::new();
+        *PALETTE.get_or_init(|| Self {
             appearance: Appearance::Light,
             background: rgb_hex(0xfffcf0),
-            surface: rgb_hex(0xf2f0e5),
-            inset: rgb_hex(0xe6e4d9),
             foreground: rgb_hex(0x100f0f),
             secondary: rgb_hex(0x575653),
             bright: rgb_hex(0x100f0f),
             accent: rgb_hex(0x205ea6),
             on_accent: rgb_hex(0xfffcf0),
-            selection: rgb_hex(0xdad8ce),
             border: rgb_hex(0xb7b5ac),
             danger: rgb_hex(0xaf3029),
             warning: rgb_hex(0x855b00),
             success: rgb_hex(0x526600),
-            mono_font: default_mono_font(),
-        }
+        })
     }
 
     pub fn normal_fill(&self) -> Color {
@@ -180,18 +171,13 @@ impl Theme {
     }
 
     pub fn from_current_dir(path: impl AsRef<Path>) -> Result<Self, ThemeLoadError> {
-        let path = path.as_ref();
-        let file = path.join("theme/colors.toml");
+        let file = path.as_ref().join("theme/colors.toml");
         let contents = fs::read_to_string(&file)
             .map_err(|error| ThemeLoadError(format!("{}: {error}", file.display())))?;
-        let name = fs::read_to_string(path.join("theme.name"))
-            .ok()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "Omarchy".into());
-        Self::from_colors_toml(name.trim(), &contents)
+        Self::from_colors_toml(&contents)
     }
 
-    pub fn from_colors_toml(name: &str, contents: &str) -> Result<Self, ThemeLoadError> {
+    pub fn from_colors_toml(contents: &str) -> Result<Self, ThemeLoadError> {
         let values: toml::Table =
             toml::from_str(contents).map_err(|error| ThemeLoadError(error.to_string()))?;
         let color = |keys: &[&str]| -> Result<Option<Color>, ThemeLoadError> {
@@ -229,10 +215,6 @@ impl Theme {
                 }
             }
         };
-        let surface = color(&["lighter_background"])?
-            .unwrap_or_else(|| mix_srgb(background, foreground, 0.05));
-        let inset =
-            color(&["dark_background"])?.unwrap_or_else(|| mix_srgb(background, foreground, 0.08));
         let bright =
             color(&["bright_foreground", "selection_foreground", "cursor"])?.unwrap_or(foreground);
         let secondary = mix_srgb(background, foreground, 0.75);
@@ -246,24 +228,18 @@ impl Theme {
                 Color::WHITE
             };
         Ok(Self {
-            name: name.to_owned(),
             appearance,
             background,
             foreground,
             accent,
             on_accent,
-            surface,
-            inset,
             bright,
             secondary,
-            selection: color(&["selection", "selection_background"])?
-                .unwrap_or_else(|| mix_srgb(background, accent, 0.2)),
             border: color(&["muted", "color8"])?
                 .unwrap_or_else(|| mix_srgb(background, foreground, 0.25)),
             danger,
             warning,
             success,
-            mono_font: default_mono_font(),
         })
     }
 }
@@ -273,7 +249,6 @@ pub fn resolve(
     system_dark: bool,
     system_accent: Color,
     omarchy_theme: &Theme,
-    desktop_font: Option<&str>,
 ) -> Theme {
     let mut theme = match mode {
         ThemeMode::Omarchy if MAC => {
@@ -283,7 +258,7 @@ pub fn resolve(
                 Theme::flexoki_light()
             }
         }
-        ThemeMode::Omarchy => omarchy_theme.clone(),
+        ThemeMode::Omarchy => *omarchy_theme,
         ThemeMode::Light => Theme::flexoki_light(),
         ThemeMode::Dark => Theme::tokyo_night(),
     };
@@ -296,9 +271,6 @@ pub fn resolve(
             } else {
                 dark
             };
-        theme.mono_font = "Menlo".into();
-    } else if let Some(font) = desktop_font.filter(|font| !font.trim().is_empty()) {
-        theme.mono_font = font.to_owned();
     }
     theme
 }
@@ -323,15 +295,12 @@ pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-pub fn default_mono_font() -> String {
+pub const fn default_mono_font() -> &'static str {
     if MAC {
-        return "Menlo".into();
+        "Menlo"
+    } else {
+        "JetBrainsMono Nerd Font"
     }
-    static FONT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    FONT.get_or_init(|| {
-        crate::desktop::monospace_family().unwrap_or_else(|| "JetBrainsMono Nerd Font".into())
-    })
-    .clone()
 }
 
 #[cfg(unix)]
@@ -407,7 +376,7 @@ mod tests {
 
     #[test]
     fn parses_ansi_colors_toml_and_infers_light_appearance() {
-        let theme = Theme::from_colors_toml("Test", ANSI).unwrap();
+        let theme = Theme::from_colors_toml(ANSI).unwrap();
         assert_eq!(theme.appearance, Appearance::Light);
         assert_eq!(theme.background, rgb_hex(0xfffcf0));
         assert_eq!(theme.foreground, rgb_hex(0x100f0f));
@@ -450,18 +419,18 @@ mod tests {
         for palette in [Theme::tokyo_night(), Theme::flexoki_light()] {
             assert!(
                 contrast_ratio(palette.foreground, palette.background) >= 4.5,
-                "{} foreground contrast too low",
-                palette.name
+                "{:?} foreground contrast too low",
+                palette.appearance
             );
             assert!(
                 contrast_ratio(palette.secondary, palette.background) >= 4.5,
-                "{} secondary contrast too low",
-                palette.name
+                "{:?} secondary contrast too low",
+                palette.appearance
             );
             assert!(
                 contrast_ratio(palette.on_accent, palette.accent) >= 4.5,
-                "{} on_accent contrast too low",
-                palette.name
+                "{:?} on_accent contrast too low",
+                palette.appearance
             );
         }
         let light_accent = resolve(
@@ -469,7 +438,6 @@ mod tests {
             false,
             rgb_hex(0xffc600),
             &Theme::flexoki_light(),
-            None,
         );
         assert!(
             contrast_ratio(light_accent.on_accent, light_accent.accent) >= 4.5,

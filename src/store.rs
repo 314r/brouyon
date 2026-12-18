@@ -1,21 +1,23 @@
 use crate::checked::NotesDir;
 use std::{
     borrow::Borrow,
-    ffi::OsStr,
+    collections::HashMap,
     fmt,
-    fs::{self, File},
-    io::{self, Write},
+    fs::{self, File, Metadata},
+    io::{self, Read, Write},
     iter,
     ops::Deref,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 const TRASH_DIR: &str = ".trash";
 const EXTENSION: &str = "md";
 pub const TEMP_PREFIX: &str = ".~";
 const PREVIEW_CHARS: usize = 200;
+const CACHE_SETTLE: Duration = Duration::from_secs(2);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -24,14 +26,18 @@ pub struct NoteId(String);
 impl NoteId {
     pub fn parse(name: impl Into<String>) -> Option<Self> {
         let name = name.into();
+        Self::is_valid(&name).then_some(Self(name))
+    }
+
+    fn is_valid(name: &str) -> bool {
         if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
-            return None;
+            return false;
         }
-        let mut components = Path::new(&name).components();
-        match (components.next(), components.next()) {
-            (Some(Component::Normal(_)), None) => Some(Self(name)),
-            _ => None,
-        }
+        let mut components = Path::new(name).components();
+        matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        )
     }
 
     pub fn as_str(&self) -> &str {
@@ -95,26 +101,88 @@ impl PartialEq<NoteId> for String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+    ctime: i64,
+    ctime_nsec: i64,
+    settled: bool,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &Metadata, scan_now: SystemTime) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let ctime = meta.ctime();
+        let ctime_nsec = meta.ctime_nsec();
+        let settled = u64::try_from(ctime)
+            .ok()
+            .zip(u32::try_from(ctime_nsec).ok())
+            .and_then(|(secs, nanos)| {
+                let ctime_sys = SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?;
+                scan_now.duration_since(ctime_sys).ok()
+            })
+            .is_some_and(|age| age >= CACHE_SETTLE);
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified,
+            ctime,
+            ctime_nsec,
+            settled,
+        })
+    }
+
+    fn matches(self, other: Self) -> bool {
+        self.settled
+            && self.dev == other.dev
+            && self.ino == other.ino
+            && self.len == other.len
+            && self.modified == other.modified
+            && self.ctime == other.ctime
+            && self.ctime_nsec == other.ctime_nsec
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Note {
     pub id: NoteId,
     pub title: String,
     pub preview: String,
     pub modified: SystemTime,
     text: String,
+    stamp: Option<FileStamp>,
+}
+
+impl PartialEq for Note {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.preview == other.preview
+            && self.modified == other.modified
+            && self.text == other.text
+    }
 }
 
 impl Note {
     pub fn new(id: NoteId, text: String, modified: SystemTime) -> Self {
+        Self::with_stamp(id, text, modified, None)
+    }
+
+    fn with_stamp(
+        id: NoteId,
+        text: String,
+        modified: SystemTime,
+        stamp: Option<FileStamp>,
+    ) -> Self {
         let (title, preview) = {
             let mut lines = content_lines(&text);
-            let title = lines.next().unwrap_or_default().to_string();
-            let preview = lines
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(PREVIEW_CHARS)
-                .collect();
+            let title = lines.next().unwrap_or_default().to_owned();
+            let preview =
+                truncate_chars(lines.next().unwrap_or_default(), PREVIEW_CHARS).to_owned();
             (title, preview)
         };
         Self {
@@ -123,56 +191,135 @@ impl Note {
             preview,
             modified,
             text,
+            stamp,
         }
     }
 
+    #[cfg(test)]
     pub fn matches(&self, terms: &[String]) -> bool {
-        if terms.is_empty() {
-            return true;
+        let mut scratch = String::new();
+        self.matches_with_buf(terms, &mut scratch)
+    }
+
+    pub fn matches_with_buf(&self, terms: &[String], scratch: &mut String) -> bool {
+        let haystack = self.text.as_str();
+        let ascii = haystack.is_ascii();
+        if ascii && terms.iter().any(|t| !t.is_ascii()) {
+            return false;
         }
-        if self.text.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
-            return terms
-                .iter()
-                .all(|term| contains_ascii_ignore_case(self.text.as_bytes(), term.as_bytes()));
-        }
-        let text = self.text.to_lowercase();
-        terms.iter().all(|term| text.contains(term.as_str()))
+        let mut lowered = false;
+        terms
+            .iter()
+            .filter(|t| t.is_ascii())
+            .chain(terms.iter().filter(|t| !t.is_ascii()))
+            .all(|term| contains_term(haystack, ascii, term, scratch, &mut lowered))
     }
 
     pub fn found_line(&self, terms: &[String]) -> Option<String> {
         if terms.is_empty() {
             return None;
         }
+        let mut scratch = String::new();
         content_lines(&self.text)
             .skip(1)
             .find(|line| {
-                if line.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
-                    return terms
-                        .iter()
-                        .any(|term| contains_ascii_ignore_case(line.as_bytes(), term.as_bytes()));
-                }
-                let line = line.to_lowercase();
-                terms.iter().any(|term| line.contains(term.as_str()))
+                let ascii = line.is_ascii();
+                let mut lowered = false;
+                terms
+                    .iter()
+                    .any(|term| contains_term(line, ascii, term, &mut scratch, &mut lowered))
             })
-            .map(|line| line.chars().take(PREVIEW_CHARS).collect())
+            .map(|line| truncate_chars(line, PREVIEW_CHARS).to_owned())
     }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    if s.len() <= max_chars {
+        return s;
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Only U+0130 ('İ' -> "i\u{307}") and U+212A ('K' -> "k") are non-ASCII code points
+/// whose Unicode lowercasing produces an ASCII letter.
+fn may_match_unicode_to_ascii(haystack: &str, ascii_term: &str) -> bool {
+    let bytes = ascii_term.as_bytes();
+    (bytes.iter().any(|&b| (b | 0x20) == b'i') && haystack.contains('\u{0130}'))
+        || (bytes.iter().any(|&b| (b | 0x20) == b'k') && haystack.contains('\u{212A}'))
+}
+
+fn to_lowercase_into(text: &str, buf: &mut String) {
+    buf.clear();
+    buf.reserve(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            buf.push(ch.to_ascii_lowercase());
+        } else {
+            buf.extend(ch.to_lowercase());
+        }
+    }
+}
+
+fn contains_term(
+    haystack: &str,
+    haystack_ascii: bool,
+    term: &str,
+    scratch: &mut String,
+    has_lowered: &mut bool,
+) -> bool {
+    if term.is_ascii() {
+        if contains_ascii_ignore_case(haystack.as_bytes(), term.as_bytes()) {
+            return true;
+        }
+        if haystack_ascii || !may_match_unicode_to_ascii(haystack, term) {
+            return false;
+        }
+    } else if haystack_ascii {
+        return false;
+    }
+    if !*has_lowered {
+        to_lowercase_into(haystack, scratch);
+        *has_lowered = true;
+    }
+    scratch.contains(term)
 }
 
 fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
+    let Some((&first, tail)) = needle.split_first() else {
         return true;
+    };
+    if needle.len() > haystack.len() {
+        return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    let first_lower = first.to_ascii_lowercase();
+    let limit = haystack.len() - tail.len();
+    let search = &haystack[..limit];
+    if first_lower.is_ascii_lowercase() {
+        for (i, &b) in search.iter().enumerate() {
+            if (b | 0x20) == first_lower
+                && haystack[i + 1..i + 1 + tail.len()].eq_ignore_ascii_case(tail)
+            {
+                return true;
+            }
+        }
+    } else {
+        let mut offset = 0;
+        while let Some(rel) = search[offset..].iter().position(|&b| b == first_lower) {
+            let i = offset + rel;
+            if haystack[i + 1..i + 1 + tail.len()].eq_ignore_ascii_case(tail) {
+                return true;
+            }
+            offset = i + 1;
+        }
+    }
+    false
 }
 
 pub fn terms(query: &str) -> Vec<String> {
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
+    query.split_whitespace().map(str::to_lowercase).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -204,12 +351,30 @@ impl Store {
         vec![self.dir.clone(), self.trash.clone()]
     }
 
+    #[cfg(test)]
     pub fn list(&self) -> io::Result<Vec<Note>> {
-        scan(&self.dir)
+        let mut notes = Vec::new();
+        let entries = fs::read_dir(&self.dir)?;
+        scan_into(&self.dir, entries, &mut notes);
+        Ok(notes)
     }
 
     pub fn list_trash(&self) -> io::Result<Vec<Note>> {
-        scan(&self.trash)
+        let mut trash = Vec::new();
+        let entries = fs::read_dir(&self.trash)?;
+        scan_into(&self.trash, entries, &mut trash);
+        Ok(trash)
+    }
+
+    /// Refreshes both `notes` and `trash` in place, reusing unchanged cached notes.
+    /// Returns `Ok(true)` if either list changed, `Ok(false)` if both are identical.
+    /// If reading either directory fails, neither vector is modified.
+    pub fn sync_lists(&self, notes: &mut Vec<Note>, trash: &mut Vec<Note>) -> io::Result<bool> {
+        let notes_entries = fs::read_dir(&self.dir)?;
+        let trash_entries = fs::read_dir(&self.trash)?;
+        let notes_changed = scan_into(&self.dir, notes_entries, notes);
+        let trash_changed = scan_into(&self.trash, trash_entries, trash);
+        Ok(notes_changed || trash_changed)
     }
 
     pub fn read(&self, id: &NoteId) -> io::Result<String> {
@@ -432,19 +597,19 @@ fn keep_stale(dir: &Path, name: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+        let os_name = entry.file_name();
+        let Some(file_name) = os_name.to_str() else {
             continue;
         };
         if file_name == legacy {
-            gone(move_to_free_name(&path, dir, stem_of(name)).map(drop))?;
+            gone(move_to_free_name(&entry.path(), dir, stem_of(name)).map(drop))?;
         } else if let Some(rest) = file_name.strip_prefix(&prefix) {
             match stale_temp_action(rest) {
                 StaleTemp::Recover => {
-                    gone(move_to_free_name(&path, dir, stem_of(name)).map(drop))?;
+                    gone(move_to_free_name(&entry.path(), dir, stem_of(name)).map(drop))?;
                 }
                 StaleTemp::Discard => {
-                    gone(fs::remove_file(&path))?;
+                    gone(fs::remove_file(entry.path()))?;
                 }
                 StaleTemp::Keep => {}
             }
@@ -567,36 +732,128 @@ fn unique_temp_name(name: &str, kind: &str) -> String {
     format!("{TEMP_PREFIX}{name}.{pid}-{seq}.{kind}")
 }
 
-fn scan(dir: &Path) -> io::Result<Vec<Note>> {
-    let mut notes = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        let Some(id) = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .and_then(NoteId::parse)
-        else {
-            continue;
-        };
-        if path.extension() != Some(OsStr::new(EXTENSION)) {
-            continue;
+fn read_note_file(
+    entry: &fs::DirEntry,
+    path: &Path,
+    id: NoteId,
+    known_meta: Option<Metadata>,
+    scan_now: SystemTime,
+) -> Option<Note> {
+    let (mut file, meta) = match known_meta {
+        Some(meta) => (File::open(path).ok()?, meta),
+        None if entry.file_type().is_ok_and(|ft| ft.is_file()) => {
+            let file = File::open(path).ok()?;
+            let meta = file.metadata().ok()?;
+            (file, meta)
         }
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
+        None => {
+            let meta = fs::metadata(path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            (File::open(path).ok()?, meta)
         }
-        let (Ok(text), Ok(modified)) = (fs::read_to_string(&path), metadata.modified()) else {
-            continue;
-        };
-        notes.push(Note::new(id, text, modified));
+    };
+    if !meta.is_file() {
+        return None;
     }
-    notes.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.id.cmp(&a.id)));
-    Ok(notes)
+    let stamp = FileStamp::from_metadata(&meta, scan_now);
+    let modified = stamp.map(|s| s.modified).or_else(|| meta.modified().ok())?;
+    let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_string(&mut text).ok()?;
+    Some(Note::with_stamp(id, text, modified, stamp))
+}
+
+fn scan_into(dir: &Path, entries: fs::ReadDir, notes: &mut Vec<Note>) -> bool {
+    let scan_now = SystemTime::now();
+    let prev_len = notes.len();
+    let mut reused = vec![false; prev_len];
+    let mut reused_count = 0usize;
+    let mut updated_stamps: Vec<(usize, Option<FileStamp>)> = Vec::new();
+    let mut fresh = Vec::new();
+    let mut path_buf = dir.to_path_buf();
+
+    {
+        let mut existing: HashMap<&str, usize> = HashMap::with_capacity(prev_len);
+        for (idx, note) in notes.iter().enumerate() {
+            existing.insert(note.id.as_str(), idx);
+        }
+
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".md") || !NoteId::is_valid(name) {
+                continue;
+            }
+            path_buf.push(&os_name);
+            let slot = existing.get(name).copied().filter(|&s| !reused[s]);
+            let mut known_meta = None;
+            if let Some(slot) = slot
+                && let Some(prev_stamp) = notes[slot].stamp
+            {
+                let Ok(meta) = fs::metadata(&path_buf) else {
+                    path_buf.pop();
+                    continue;
+                };
+                if !meta.is_file() {
+                    path_buf.pop();
+                    continue;
+                }
+                if FileStamp::from_metadata(&meta, scan_now)
+                    .is_some_and(|cur| prev_stamp.matches(cur))
+                {
+                    reused[slot] = true;
+                    reused_count += 1;
+                    path_buf.pop();
+                    continue;
+                }
+                known_meta = Some(meta);
+            }
+            let id = NoteId(name.to_owned());
+            let read = read_note_file(&entry, &path_buf, id, known_meta, scan_now);
+            path_buf.pop();
+            if let Some(note) = read {
+                if let Some(slot) = slot
+                    && notes[slot] == note
+                {
+                    reused[slot] = true;
+                    reused_count += 1;
+                    updated_stamps.push((slot, note.stamp));
+                } else {
+                    fresh.push(note);
+                }
+            }
+        }
+    }
+
+    for (slot, stamp) in updated_stamps {
+        notes[slot].stamp = stamp;
+    }
+
+    let order_cmp = |a: &Note, b: &Note| b.modified.cmp(&a.modified).then_with(|| b.id.cmp(&a.id));
+    if fresh.is_empty()
+        && reused_count == prev_len
+        && notes.windows(2).all(|w| order_cmp(&w[0], &w[1]).is_le())
+    {
+        return false;
+    }
+
+    if prev_len > 0 {
+        let mut idx = 0;
+        notes.retain(|_| {
+            let keep = reused[idx];
+            idx += 1;
+            keep
+        });
+    }
+    notes.extend(fresh);
+    notes.sort_by(order_cmp);
+    true
 }
 
 fn content_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -1300,5 +1557,48 @@ mod tests {
         let note = &store.list().unwrap()[0];
         assert_eq!(note.title, "Groceries");
         assert_eq!(note.preview, "milk");
+    }
+
+    #[test]
+    fn sync_lists_detects_same_length_in_place_edits_and_skips_unchanged() {
+        let (dir, store) = store();
+        let path = dir.path().join("a.md");
+        fs::write(&path, "aaaa").unwrap();
+        let mut notes = Vec::new();
+        let mut trash = Vec::new();
+
+        assert!(store.sync_lists(&mut notes, &mut trash).unwrap());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "aaaa");
+
+        assert!(!store.sync_lists(&mut notes, &mut trash).unwrap());
+
+        // Same-length immediate in-place overwrite within the racy window must still be detected.
+        fs::write(&path, "bbbb").unwrap();
+        assert!(store.sync_lists(&mut notes, &mut trash).unwrap());
+        assert_eq!(notes[0].title, "bbbb");
+
+        // Deletion is detected.
+        fs::remove_file(&path).unwrap();
+        assert!(store.sync_lists(&mut notes, &mut trash).unwrap());
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn search_handles_unicode_to_ascii_lowercasing_edge_cases() {
+        let kelvin = note("Temperature 300\u{212A}");
+        assert!(kelvin.matches(&terms("k")));
+        assert!(kelvin.matches(&terms("300k")));
+
+        let dotted_i = note("\u{0130}stanbul\nBody with \u{0130}zmir");
+        assert!(dotted_i.matches(&terms("i")));
+        assert_eq!(
+            dotted_i.found_line(&terms("i")).as_deref(),
+            Some("Body with \u{0130}zmir")
+        );
+
+        let ascii_only = note("Plain ASCII note");
+        assert!(!ascii_only.matches(&terms("café")));
+        assert_eq!(ascii_only.found_line(&terms("café")), None);
     }
 }

@@ -23,10 +23,56 @@ pub struct Decorations {
     pub strikes: Vec<(usize, usize, Option<Color>)>,
 }
 
+fn push_run(runs: &mut Vec<(Range<usize>, u8)>, start: usize, end: usize, marks: u8) {
+    if marks == 0 || start >= end {
+        return;
+    }
+    if let Some((last_range, last_marks)) = runs.last_mut()
+        && *last_marks == marks
+        && last_range.end == start
+    {
+        last_range.end = end;
+    } else {
+        runs.push((start..end, marks));
+    }
+}
+
+fn close_active_through(
+    active_spans: &mut Vec<(usize, u8)>,
+    counts: &mut [u32; 8],
+    active: &mut u8,
+    cursor: &mut usize,
+    limit: usize,
+    runs: &mut Vec<(Range<usize>, u8)>,
+) {
+    while let Some(&(end, _)) = active_spans.last()
+        && end <= limit
+    {
+        push_run(runs, *cursor, end, *active);
+        *cursor = end;
+        while let Some(&(e, mark)) = active_spans.last()
+            && e == end
+        {
+            active_spans.pop();
+            let idx = mark.trailing_zeros() as usize;
+            counts[idx] -= 1;
+            if counts[idx] == 0 {
+                *active &= !mark;
+            }
+        }
+    }
+}
+
 pub fn analyze(text: &str) -> (Parsed, usize) {
-    let mut marks = vec![0u8; text.len()];
+    let mut runs: Vec<(Range<usize>, u8)> = Vec::new();
+    // Active spans ordered by `end` descending so the soonest-ending span is at the back.
+    let mut active_spans: Vec<(usize, u8)> = Vec::new();
+    let mut counts = [0u32; 8];
+    let mut active = 0u8;
+    let mut cursor = 0;
     let mut words = 0;
     let mut in_word = false;
+
     for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
         count_word_event(&event, &mut words, &mut in_word);
         let (mark, range) = match event {
@@ -46,21 +92,39 @@ pub fn analyze(text: &str) -> (Parsed, usize) {
             }
             _ => continue,
         };
-        for byte in &mut marks[range] {
-            *byte |= mark;
+        if range.start >= range.end {
+            continue;
         }
+        debug_assert!(range.start >= cursor);
+        let start = range.start.max(cursor);
+        close_active_through(
+            &mut active_spans,
+            &mut counts,
+            &mut active,
+            &mut cursor,
+            start,
+            &mut runs,
+        );
+        push_run(&mut runs, cursor, start, active);
+        cursor = start;
+
+        let insert_at = active_spans
+            .iter()
+            .rposition(|&(end, _)| end >= range.end)
+            .map_or(0, |pos| pos + 1);
+        active_spans.insert(insert_at, (range.end, mark));
+        counts[mark.trailing_zeros() as usize] += 1;
+        active |= mark;
     }
 
-    let mut runs = Vec::new();
-    let mut start = 0;
-    for end in 1..=marks.len() {
-        if end == marks.len() || marks[end] != marks[start] {
-            if marks[start] != 0 {
-                runs.push((start..end, marks[start]));
-            }
-            start = end;
-        }
-    }
+    close_active_through(
+        &mut active_spans,
+        &mut counts,
+        &mut active,
+        &mut cursor,
+        usize::MAX,
+        &mut runs,
+    );
     (Parsed(runs), words + usize::from(in_word))
 }
 
@@ -216,15 +280,33 @@ fn count_word_event(event: &Event<'_>, count: &mut usize, counts: &mut bool) {
             | TagEnd::Strikethrough
             | TagEnd::Link
             | TagEnd::Image,
-        ) => "",
-        _ => " ",
-    };
-    for character in read.chars() {
-        if character.is_whitespace() {
+        ) => return,
+        _ => {
             *count += usize::from(*counts);
             *counts = false;
-        } else {
-            *counts |= character.is_alphanumeric();
+            return;
+        }
+    };
+    let bytes = read.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                *count += usize::from(*counts);
+                *counts = false;
+            } else {
+                *counts |= b.is_ascii_alphanumeric();
+            }
+            i += 1;
+        } else if let Some(character) = read[i..].chars().next() {
+            if character.is_whitespace() {
+                *count += usize::from(*counts);
+                *counts = false;
+            } else {
+                *counts |= character.is_alphanumeric();
+            }
+            i += character.len_utf8();
         }
     }
 }
@@ -570,5 +652,79 @@ mod tests {
         assert_eq!(word_count("AT&amp;T and a\\*b"), 3);
         assert_eq!(word_count("**bold** *italic*"), 2);
         assert_eq!(word_count("end of one\n**start** of the next"), 7);
+    }
+
+    #[test]
+    fn ascii_word_classification_matches_unicode_char_methods() {
+        for b in 0u8..128 {
+            let ch = b as char;
+            assert_eq!(
+                b == b' ' || b.wrapping_sub(0x09) <= 4,
+                ch.is_whitespace(),
+                "whitespace mismatch for byte {b:#x}"
+            );
+            assert_eq!(
+                b.is_ascii_alphanumeric(),
+                ch.is_alphanumeric(),
+                "alphanumeric mismatch for byte {b:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_pass_analyze_matches_byte_map_reference() {
+        let reference = |text: &str| {
+            let mut marks = vec![0u8; text.len()];
+            for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+                let (mark, range) = match event {
+                    Event::Start(Tag::Heading { .. }) => (HEADING, range),
+                    Event::Start(Tag::Strong) => (STRONG, range),
+                    Event::Start(Tag::Emphasis) => (EMPHASIS, range),
+                    Event::Start(Tag::Strikethrough) => (STRIKE, range),
+                    Event::Start(Tag::Link { .. } | Tag::Image { .. }) => (LINK, range),
+                    Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => (CODE, range),
+                    Event::Start(Tag::BlockQuote(_)) => (QUOTE, range),
+                    Event::TaskListMarker(_) | Event::Rule => (MARKER, range),
+                    Event::Start(Tag::Item) => {
+                        let bullet = text[range.clone()]
+                            .find(char::is_whitespace)
+                            .unwrap_or(range.len());
+                        (MARKER, range.start..range.start + bullet)
+                    }
+                    _ => continue,
+                };
+                for byte in &mut marks[range] {
+                    *byte |= mark;
+                }
+            }
+            let mut runs = Vec::new();
+            let mut start = 0;
+            for end in 1..=marks.len() {
+                if end == marks.len() || marks[end] != marks[start] {
+                    if marks[start] != 0 {
+                        runs.push((start..end, marks[start]));
+                    }
+                    start = end;
+                }
+            }
+            Parsed(runs)
+        };
+
+        for sample in [
+            "",
+            "plain text without markdown",
+            "# Heading **bold *both* ~~strike~~** [link `code`](https://x)\n",
+            "> > nested quote\n> - [x] **task** *item*\n> - [ ] second\n",
+            "***triple*** ~~**nested**~~ `code`\n\n---\n\n1. one\n2. two\n",
+            "```rust\nlet x = 1;\n```\n\n> [link](http://a) and ~~[b](http://b)~~\n",
+            "日本語 **太字 *斜体*** [リンク](http://x) ~~取消~~\n",
+            "***\n**unterminated *nest\n`open\n",
+        ] {
+            assert_eq!(
+                analyze(sample).0,
+                reference(sample),
+                "mismatch for {sample:?}"
+            );
+        }
     }
 }

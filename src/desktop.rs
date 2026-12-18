@@ -10,7 +10,7 @@ use rune::Color;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -80,18 +80,22 @@ impl Desktop {
                 ..Self::default()
             };
         }
+        let font_child = spawn_monospace_family();
         let paths = Paths::from_env();
         let corners = hyprland::sockets()
             .and_then(|sockets| hyprland::rounding(&sockets))
             .map(|r| Corners::from_rounding(r as f32))
             .unwrap_or_default();
-        let font = monospace_family();
+        let transparency = paths.transparency();
+        let text_scale = paths.text_scale();
+        let omarchy_theme = Theme::system_from_home(Some(&paths.home));
+        let font = font_child.and_then(finish_monospace_family);
         Self {
-            transparency: paths.transparency(),
-            text_scale: paths.text_scale(),
+            transparency,
+            text_scale,
             font,
             corners,
-            omarchy_theme: Theme::system_from_home(Some(&paths.home)),
+            omarchy_theme,
         }
     }
 
@@ -166,12 +170,17 @@ pub fn spawn_watcher(shared: Arc<Mutex<Desktop>>, wake: impl Fn() + Send + Sync 
             let mut watcher = watcher;
             let mut fonts = fonts_stamp(&paths);
             while watcher.recv_settled(SETTLE) {
-                let (previous, current_corners) = {
+                let (previous_font, current_corners) = {
                     let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    (guard.clone(), guard.corners)
+                    (guard.font.clone(), guard.corners)
                 };
-                let (next, next_fonts) =
-                    reread(&paths, &previous, current_corners, fonts, monospace_family);
+                let (next, next_fonts) = reread(
+                    &paths,
+                    previous_font,
+                    current_corners,
+                    fonts,
+                    monospace_family,
+                );
                 fonts = next_fonts;
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let updated = Desktop {
@@ -189,12 +198,11 @@ pub fn spawn_watcher(shared: Arc<Mutex<Desktop>>, wake: impl Fn() + Send + Sync 
 
 fn reread(
     paths: &Paths,
-    previous: &Desktop,
+    mut font: Option<String>,
     corners: Corners,
     fonts: Option<FontsStamp>,
     monospace: impl FnOnce() -> Option<String>,
 ) -> (Desktop, Option<FontsStamp>) {
-    let mut font = previous.font.clone();
     let stamp = fonts_stamp(paths);
     let next_fonts = if stamp != fonts {
         if stamp.is_none() {
@@ -219,14 +227,27 @@ fn fonts_stamp(paths: &Paths) -> Option<FontsStamp> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-/// fontconfig is where `omarchy font set` records the choice.
-pub fn monospace_family() -> Option<String> {
-    let output = Command::new("fc-match")
+fn spawn_monospace_family() -> Option<Child> {
+    Command::new("fc-match")
         .args(["monospace", "-f", "%{family}"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn finish_monospace_family(child: Child) -> Option<String> {
+    let output = child
+        .wait_with_output()
         .ok()
         .filter(|output| output.status.success())?;
     first_family(&String::from_utf8(output.stdout).ok()?)
+}
+
+/// fontconfig is where `omarchy font set` records the choice.
+pub fn monospace_family() -> Option<String> {
+    finish_monospace_family(spawn_monospace_family()?)
 }
 
 fn first_family(families: &str) -> Option<String> {
@@ -436,20 +457,25 @@ mod tests {
     #[test]
     fn the_font_is_only_looked_up_when_its_file_changes() {
         let (_dir, paths) = omarchy();
-        let previous = Desktop::default();
         let unexpected = || panic!("the file hasn't changed");
 
         let stamp = fonts_stamp(&paths);
-        let (next, stamp) = reread(&paths, &previous, Corners::default(), stamp, unexpected);
+        let (next, stamp) = reread(&paths, None, Corners::default(), stamp, unexpected);
         assert_eq!(next.font, None);
 
         fs::write(paths.fontconfig.join("fonts.conf"), "<fontconfig/>").unwrap();
-        let (next, stamp) = reread(&paths, &previous, Corners::default(), stamp, || {
+        let (next, stamp) = reread(&paths, None, Corners::default(), stamp, || {
             Some("Chosen".into())
         });
         assert_eq!(next.font, Some("Chosen".into()));
 
-        let (later, stamp) = reread(&paths, &next, Corners::default(), stamp, unexpected);
+        let (later, stamp) = reread(
+            &paths,
+            next.font.clone(),
+            Corners::default(),
+            stamp,
+            unexpected,
+        );
         assert_eq!(later.font, Some("Chosen".into()), "and then it's kept");
 
         fs::write(
@@ -457,15 +483,25 @@ mod tests {
             "<fontconfig></fontconfig>",
         )
         .unwrap();
-        let (failed, stamp) = reread(&paths, &later, Corners::default(), stamp, || None);
+        let (failed, stamp) = reread(
+            &paths,
+            later.font.clone(),
+            Corners::default(),
+            stamp,
+            || None,
+        );
         assert_eq!(
             failed.font,
             Some("Chosen".into()),
             "a failed lookup keeps it"
         );
-        let (recovered, _) = reread(&paths, &failed, Corners::default(), stamp, || {
-            Some("Recovered".into())
-        });
+        let (recovered, _) = reread(
+            &paths,
+            failed.font.clone(),
+            Corners::default(),
+            stamp,
+            || Some("Recovered".into()),
+        );
         assert_eq!(
             recovered.font,
             Some("Recovered".into()),

@@ -61,10 +61,17 @@ fn indent_of(line: &str) -> &str {
 
 fn is_rule(line: &str) -> bool {
     let mut marks = line.chars().filter(|c| !c.is_whitespace());
-    let Some(first) = marks.next() else {
+    let Some(first) = marks.next().filter(|c| matches!(c, '-' | '*' | '_')) else {
         return false;
     };
-    matches!(first, '-' | '*' | '_') && marks.clone().count() >= 2 && marks.all(|c| c == first)
+    let mut count = 1usize;
+    for c in marks {
+        if c != first {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
 fn item(line: &str) -> Option<Item<'_>> {
@@ -113,6 +120,10 @@ fn item(line: &str) -> Option<Item<'_>> {
 }
 
 fn parse_fence(line: &str) -> Option<(u8, usize, bool)> {
+    let first = *line.as_bytes().first()?;
+    if first < 0x80 && !matches!(first, b'`' | b'~' | b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
+        return None;
+    }
     let trimmed = line.trim_start();
     let ch = *trimmed.as_bytes().first()?;
     if ch != b'`' && ch != b'~' {
@@ -127,8 +138,11 @@ fn parse_fence(line: &str) -> Option<(u8, usize, bool)> {
 }
 
 fn in_code(before: &str) -> bool {
+    if !before.contains("```") && !before.contains("~~~") {
+        return false;
+    }
     let mut open: Option<(u8, usize)> = None;
-    for line in before.lines() {
+    for line in before.split('\n') {
         let Some((ch, count, has_info)) = parse_fence(line) else {
             continue;
         };
@@ -169,7 +183,7 @@ pub fn after_enter(text: &str, cursor: usize) -> Option<Edit> {
         return None;
     }
     let (above_start, above) = line_at(text, new_start - 1);
-    if in_code(&text[..above_start]) {
+    if item(above).is_none() || in_code(&text[..above_start]) {
         return None;
     }
     let item = item(above)?;

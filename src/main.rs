@@ -66,17 +66,17 @@ fn main() -> ExitCode {
         }
     };
     let desktop = Desktop::read_initial();
-    let initial_font = desktop
-        .font
-        .clone()
-        .unwrap_or_else(theme::default_mono_font);
+    let initial_font = desktop.font.clone();
     let initial_rem = config.rem_px(desktop.text_scale);
     let problem = startup_problem([config_problem, folder_problem]);
 
     *STARTUP.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(Brouyon::new(store, config, desktop, problem));
 
-    let font_ref: &'static str = Box::leak(initial_font.into_boxed_str());
+    let font_ref: &'static str = match initial_font {
+        Some(font) => Box::leak(font.into_boxed_str()),
+        None => theme::default_mono_font(),
+    };
     let spec = AppSpec {
         min_size: Some((480.0, 320.0)),
         families: (font_ref, font_ref),

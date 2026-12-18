@@ -15,17 +15,18 @@ use crate::{
     ui::{BAR_BUTTON_HEIGHT, ButtonVariant, TAB_PADDING, Ui},
     watch::{FolderWatcher, WatchStop},
 };
-use chrono::Datelike;
+use chrono::{Datelike, Timelike};
 use rune::{
     Align, AppHandle, CloseResponse, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec,
-    Side, SystemMaterial, TextEdit, Tx, WindowHandle, col, el, icon, row, text, text_input,
+    Side, SystemMaterial, TextEdit, Tx, WindowHandle, col, el, icon, memo, row, text, text_input,
 };
 use rune_kit::ScrollBar;
 use std::{
     borrow::Cow,
+    cell::RefCell,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -112,11 +113,74 @@ enum Confirm {
     EmptyTrash,
 }
 
+#[derive(Clone, Copy)]
+pub enum MenuAction {
+    NewNote,
+    FindNote,
+    StepNote(bool),
+    CopyNote,
+    MoveToTrash,
+    ToggleTrash,
+    StepTextSize(bool),
+    ResetTextSize,
+    ToggleShortcuts,
+}
+
+fn empty_terms() -> Arc<[String]> {
+    static EMPTY: OnceLock<Arc<[String]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+struct FilterState {
+    terms: Arc<[String]>,
+    indices: Option<Arc<[usize]>>,
+    rev: u64,
+}
+
+struct FilterCache {
+    in_trash: bool,
+    list_rev: u64,
+    query: String,
+    terms: Arc<[String]>,
+    indices: Option<Arc<[usize]>>,
+    rev: u64,
+}
+
+impl Default for FilterCache {
+    fn default() -> Self {
+        Self {
+            in_trash: false,
+            list_rev: u64::MAX,
+            query: String::new(),
+            terms: empty_terms(),
+            indices: None,
+            rev: 0,
+        }
+    }
+}
+
+struct DecorationsCache {
+    parsed_rev: u64,
+    colors: [Color; 3],
+    decorations: markdown::Decorations,
+}
+
+impl Default for DecorationsCache {
+    fn default() -> Self {
+        Self {
+            parsed_rev: 0,
+            colors: [Color::TRANSPARENT; 3],
+            decorations: markdown::Decorations::default(),
+        }
+    }
+}
+
 pub struct Brouyon {
     store: Store,
     config: Config,
     desktop: Desktop,
     desktop_shared: Arc<Mutex<Desktop>>,
+    desktop_dirty: Arc<AtomicBool>,
     notes: Vec<Note>,
     trash: Vec<Note>,
     selection: Selection,
@@ -124,9 +188,11 @@ pub struct Brouyon {
     editor: TextEdit,
     seen: String,
     parsed: markdown::Parsed,
+    parsed_rev: u64,
+    decorations_cache: RefCell<DecorationsCache>,
     filter: TextEdit,
     filter_open: bool,
-    listed_for: Vec<String>,
+    filter_cache: RefCell<FilterCache>,
     save_state: SaveState,
     loaded: Option<Loaded>,
     problem: Option<String>,
@@ -162,7 +228,7 @@ impl Brouyon {
         let applied_font = desktop
             .font
             .clone()
-            .unwrap_or_else(theme::default_mono_font);
+            .unwrap_or_else(|| theme::default_mono_font().into());
         let desktop_shared = Arc::new(Mutex::new(desktop.clone()));
         let bridge = Arc::new(Mutex::new(SettingsBridge::new(
             config.clone(),
@@ -174,6 +240,7 @@ impl Brouyon {
             config,
             desktop,
             desktop_shared,
+            desktop_dirty: Arc::new(AtomicBool::new(false)),
             notes: Vec::new(),
             trash: Vec::new(),
             selection: Selection::Blank,
@@ -181,9 +248,11 @@ impl Brouyon {
             editor: TextEdit::new(""),
             seen: String::new(),
             parsed: markdown::Parsed::default(),
+            parsed_rev: 1,
+            decorations_cache: RefCell::new(DecorationsCache::default()),
             filter: TextEdit::new(""),
             filter_open: false,
-            listed_for: Vec::new(),
+            filter_cache: RefCell::new(FilterCache::default()),
             save_state: SaveState::default(),
             loaded: None,
             problem: None,
@@ -212,21 +281,22 @@ impl Brouyon {
         this
     }
 
+    fn bridge(&self) -> MutexGuard<'_, SettingsBridge> {
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn attach_handles(&mut self, app_handle: AppHandle<Self>, window_handle: WindowHandle) {
-        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.bridge();
         guard.main_app = Some(app_handle);
         guard.main_window = Some(window_handle);
     }
 
     pub fn start_watchers(&mut self) {
-        let main_app = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .main_app
-            .clone();
+        let main_app = self.bridge().main_app.clone();
         let bridge = Arc::clone(&self.bridge);
+        let desktop_dirty = Arc::clone(&self.desktop_dirty);
         desktop::spawn_watcher(Arc::clone(&self.desktop_shared), move || {
+            desktop_dirty.store(true, Ordering::Release);
             if let Some(app) = &main_app {
                 app.wake();
             }
@@ -242,12 +312,7 @@ impl Brouyon {
     pub fn watch_notes(&mut self) {
         self.notes_watch = None;
         let dirty = Arc::clone(&self.notes_dirty);
-        let main_app = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .main_app
-            .clone();
+        let main_app = self.bridge().main_app.clone();
         let folders = self.store.folders();
         match FolderWatcher::new(folders, false) {
             Ok(mut watcher) => {
@@ -279,7 +344,7 @@ impl Brouyon {
     }
 
     pub fn sync_bridge(&self) {
-        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.bridge();
         guard.snapshot = SettingsSnapshot {
             config: self.config.clone(),
             desktop: self.desktop.clone(),
@@ -294,10 +359,11 @@ impl Brouyon {
     }
 
     fn sync_seen(&mut self) {
-        self.seen = self.editor.text.clone();
+        self.seen.clone_from(&self.editor.text);
         let (parsed, words) = markdown::analyze(&self.seen);
         self.parsed = parsed;
         self.words = words;
+        self.parsed_rev = self.parsed_rev.wrapping_add(1);
     }
 
     fn replace_editor(&mut self, text: &str, tx: &mut Tx) {
@@ -339,22 +405,29 @@ impl Brouyon {
             changed = true;
         }
 
-        {
-            let latest = self
-                .desktop_shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if latest != self.desktop {
-                self.desktop = latest;
+        if self.desktop_dirty.swap(false, Ordering::AcqRel) {
+            let desktop_changed = {
+                let guard = self
+                    .desktop_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard != self.desktop {
+                    self.desktop = guard.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if desktop_changed {
                 let desired_font = self
                     .desktop
                     .font
-                    .clone()
-                    .unwrap_or_else(theme::default_mono_font);
+                    .as_deref()
+                    .unwrap_or(theme::default_mono_font());
                 if !MAC && desired_font != self.applied_font {
-                    self.applied_font = desired_font.clone();
-                    tx.set_font_families(desired_font.clone(), desired_font);
+                    self.applied_font.clear();
+                    self.applied_font.push_str(desired_font);
+                    tx.set_font_families(desired_font.to_owned(), desired_font.to_owned());
                 }
                 self.sync_bridge();
                 changed = true;
@@ -538,15 +611,11 @@ impl Brouyon {
     }
 
     fn reload_lists(&mut self) -> bool {
-        match self
-            .store
-            .list()
-            .and_then(|notes| Ok((notes, self.store.list_trash()?)))
-        {
-            Ok((notes, trash)) => {
-                self.notes = notes;
-                self.trash = trash;
-                self.list_rev = self.list_rev.wrapping_add(1);
+        match self.store.sync_lists(&mut self.notes, &mut self.trash) {
+            Ok(changed) => {
+                if changed {
+                    self.list_rev = self.list_rev.wrapping_add(1);
+                }
                 if self.save_state.kept().is_some() {
                     self.problem = None;
                 }
@@ -699,12 +768,7 @@ impl Brouyon {
     }
 
     fn close_settings_if_open(&self) {
-        let settings = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings_window
-            .clone();
+        let settings = self.bridge().settings_window.clone();
         if let Some(handle) = settings {
             kept::close_textless_handle(&handle);
         }
@@ -739,7 +803,7 @@ impl Brouyon {
     }
 
     fn open_filter(&mut self, tx: &mut Tx) {
-        let nothing_kept = self.terms().is_empty();
+        let nothing_kept = self.filter_state().terms.is_empty();
         self.filter_open = true;
         if nothing_kept {
             self.filter.clear();
@@ -752,37 +816,106 @@ impl Brouyon {
 
     fn close_filter(&mut self) {
         self.filter_open = false;
+        let mut cache = self.filter_cache.borrow_mut();
+        cache.list_rev = u64::MAX;
+        cache.terms = empty_terms();
+        cache.indices = None;
     }
 
-    fn terms(&self) -> Vec<String> {
-        if !self.filter_open {
-            return Vec::new();
-        }
-        store::terms(&self.filter.text)
-    }
-
-    fn rows(&self) -> Vec<Selection> {
-        let terms = self.terms();
-        let found = |note: &&Note| note.matches(&terms);
+    fn active_list(&self) -> &[Note] {
         if self.selection.in_trash() {
-            self.trash
-                .iter()
-                .filter(found)
-                .map(|note| Selection::Trashed(note.id.clone()))
-                .collect()
+            &self.trash
         } else {
-            let blank = self.selection == Selection::Blank && terms.is_empty();
-            let notes = self.notes.iter().filter(found);
-            blank
-                .then_some(Selection::Blank)
-                .into_iter()
-                .chain(notes.map(|note| Selection::Note(note.id.clone())))
-                .collect()
+            &self.notes
         }
+    }
+
+    fn filter_state(&self) -> FilterState {
+        if !self.filter_open {
+            return FilterState {
+                terms: empty_terms(),
+                indices: None,
+                rev: 0,
+            };
+        }
+        let in_trash = self.selection.in_trash();
+        let mut cache = self.filter_cache.borrow_mut();
+        if cache.in_trash != in_trash
+            || cache.list_rev != self.list_rev
+            || cache.query != self.filter.text
+        {
+            cache.in_trash = in_trash;
+            cache.list_rev = self.list_rev;
+            cache.query.clone_from(&self.filter.text);
+            let terms = store::terms(&self.filter.text);
+            let indices = if terms.is_empty() {
+                None
+            } else {
+                let mut scratch = String::new();
+                let matched: Vec<usize> = self
+                    .active_list()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.matches_with_buf(&terms, &mut scratch))
+                    .map(|(i, _)| i)
+                    .collect();
+                Some(Arc::from(matched))
+            };
+            cache.terms = Arc::from(terms);
+            cache.indices = indices;
+            cache.rev = cache.rev.wrapping_add(1).max(1);
+        }
+        FilterState {
+            terms: Arc::clone(&cache.terms),
+            indices: cache.indices.clone(),
+            rev: cache.rev,
+        }
+    }
+
+    fn has_blank_row(&self, terms_empty: bool) -> bool {
+        !self.selection.in_trash() && self.selection == Selection::Blank && terms_empty
+    }
+
+    fn row_selection(&self, idx: usize) -> Option<Selection> {
+        let in_trash = self.selection.in_trash();
+        let filter = self.filter_state();
+        let has_blank = self.has_blank_row(filter.terms.is_empty());
+        let note = self.row_note(in_trash, has_blank, filter.indices.as_deref(), idx)?;
+        Some(match note {
+            Some(note) if in_trash => Selection::Trashed(note.id.clone()),
+            Some(note) => Selection::Note(note.id.clone()),
+            None => Selection::Blank,
+        })
+    }
+
+    #[cfg(test)]
+    fn rows(&self) -> Vec<Selection> {
+        let filter = self.filter_state();
+        let count = match &filter.indices {
+            Some(indices) => indices.len(),
+            None => {
+                usize::from(self.has_blank_row(filter.terms.is_empty())) + self.active_list().len()
+            }
+        };
+        (0..count).filter_map(|i| self.row_selection(i)).collect()
     }
 
     fn selected_row(&self) -> Option<usize> {
-        self.rows().iter().position(|row| *row == self.selection)
+        let filter = self.filter_state();
+        let has_blank = self.has_blank_row(filter.terms.is_empty());
+        match &self.selection {
+            Selection::Blank => has_blank.then_some(0),
+            Selection::Note(id) | Selection::Trashed(id) => {
+                let source = self.active_list();
+                match filter.indices {
+                    Some(indices) => indices.iter().position(|&i| source[i].id == *id),
+                    None => source
+                        .iter()
+                        .position(|note| note.id == *id)
+                        .map(|i| i + usize::from(has_blank)),
+                }
+            }
+        }
     }
 
     fn reveal_selection(&self, tx: &mut Tx) {
@@ -797,7 +930,6 @@ impl Brouyon {
         if self.flush(tx).is_none() {
             return;
         }
-        let rows = self.rows();
         let target = match (self.selected_row(), down) {
             (Some(row), true) => row + 1,
             (None, true) => 0,
@@ -810,8 +942,8 @@ impl Brouyon {
             (Some(row), false) => row - 1,
             (None, false) => return,
         };
-        if let Some(selection) = rows.get(target) {
-            self.select(selection.clone(), tx);
+        if let Some(selection) = self.row_selection(target) {
+            self.select(selection, tx);
         }
     }
 
@@ -879,10 +1011,11 @@ impl Brouyon {
     }
 
     fn show_next_trashed(&mut self, kept: Kept, tx: &mut Tx) {
-        if self.rows().is_empty() {
+        let next = self.row_selection(0).or_else(|| {
             self.close_filter();
-        }
-        match self.rows().into_iter().next() {
+            self.row_selection(0)
+        });
+        match next {
             Some(next) => self.open(next, kept, tx),
             None => self.show_notes(tx),
         }
@@ -975,12 +1108,7 @@ impl Brouyon {
     }
 
     pub fn open_settings(&mut self, _tx: &mut Tx) {
-        let existing = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings_window
-            .clone();
+        let existing = self.bridge().settings_window.clone();
         if let Some(handle) = existing
             && !handle.is_closed()
         {
@@ -1114,68 +1242,45 @@ impl Brouyon {
         self.check_editor_changed(tx);
     }
 
-    pub fn menu_new_note(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.select(Selection::Blank, tx);
+    pub fn menu_action(&mut self, action: MenuAction, tx: &mut Tx) {
+        if matches!(action, MenuAction::ToggleShortcuts) {
+            if self.confirm.is_none() {
+                self.toggle_shortcuts(tx);
+            }
+            return;
         }
-    }
-
-    pub fn menu_find_note(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.open_filter(tx);
+        if self.dialog_is_open() {
+            return;
         }
-    }
-
-    pub fn menu_step_note(&mut self, down: bool, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.step(down, tx);
-        }
-    }
-
-    pub fn menu_copy_note(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.copy_note(self.config.copy_as, tx);
-        }
-    }
-
-    pub fn menu_move_to_trash(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.move_to_trash(tx);
-        }
-    }
-
-    pub fn menu_toggle_trash(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.toggle_trash(tx);
-        }
-    }
-
-    pub fn menu_increase_text_size(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.set_text_percent(self.config.text_percent.larger(), tx);
-        }
-    }
-
-    pub fn menu_decrease_text_size(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.set_text_percent(self.config.text_percent.smaller(), tx);
-        }
-    }
-
-    pub fn menu_reset_text_size(&mut self, tx: &mut Tx) {
-        if !self.dialog_is_open() {
-            self.set_text_percent(TextPercent::default(), tx);
-        }
-    }
-
-    pub fn menu_toggle_shortcuts(&mut self, tx: &mut Tx) {
-        if self.confirm.is_none() {
-            self.toggle_shortcuts(tx);
+        match action {
+            MenuAction::NewNote => self.select(Selection::Blank, tx),
+            MenuAction::FindNote => self.open_filter(tx),
+            MenuAction::StepNote(down) => self.step(down, tx),
+            MenuAction::CopyNote => self.copy_note(self.config.copy_as, tx),
+            MenuAction::MoveToTrash => self.move_to_trash(tx),
+            MenuAction::ToggleTrash => self.toggle_trash(tx),
+            MenuAction::StepTextSize(larger) => self.step_text_percent(larger, tx),
+            MenuAction::ResetTextSize => self.set_text_percent(TextPercent::default(), tx),
+            MenuAction::ToggleShortcuts => unreachable!(),
         }
     }
 
     pub fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.restart_idle_timer(tx);
+
+        if is_primary(ev.mods) && !ev.mods.shift {
+            match &ev.key {
+                Key::Command('q') => {
+                    self.quit(tx);
+                    return true;
+                }
+                Key::Command('w') if MAC => {
+                    self.close_window(tx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
 
         if self.confirm.is_some() {
             return match &ev.key {
@@ -1188,14 +1293,6 @@ impl Brouyon {
                     true
                 }
                 Key::Tab => false,
-                Key::Command('q') if is_primary(ev.mods) && !ev.mods.shift => {
-                    self.quit(tx);
-                    true
-                }
-                Key::Command('w') if MAC && is_primary(ev.mods) && !ev.mods.shift => {
-                    self.close_window(tx);
-                    true
-                }
                 _ => true,
             };
         }
@@ -1211,14 +1308,6 @@ impl Brouyon {
                     true
                 }
                 Key::Tab | Key::Up | Key::Down | Key::PageUp | Key::PageDown => false,
-                Key::Command('q') if is_primary(ev.mods) && !ev.mods.shift => {
-                    self.quit(tx);
-                    true
-                }
-                Key::Command('w') if MAC && is_primary(ev.mods) && !ev.mods.shift => {
-                    self.close_window(tx);
-                    true
-                }
                 _ => true,
             };
         }
@@ -1273,11 +1362,11 @@ impl Brouyon {
                 true
             }
             Key::Command('=' | '+') if is_primary(ev.mods) => {
-                self.set_text_percent(self.config.text_percent.larger(), tx);
+                self.step_text_percent(true, tx);
                 true
             }
             Key::Command('-') if is_primary(ev.mods) => {
-                self.set_text_percent(self.config.text_percent.smaller(), tx);
+                self.step_text_percent(false, tx);
                 true
             }
             Key::Command('0') if is_primary(ev.mods) => {
@@ -1290,14 +1379,6 @@ impl Brouyon {
             }
             Key::Command('/') if is_primary(ev.mods) => {
                 self.toggle_shortcuts(tx);
-                true
-            }
-            Key::Command('q') if is_primary(ev.mods) && !ev.mods.shift => {
-                self.quit(tx);
-                true
-            }
-            Key::Command('w') if MAC && is_primary(ev.mods) && !ev.mods.shift => {
-                self.close_window(tx);
                 true
             }
             _ => false,
@@ -1320,10 +1401,10 @@ impl Brouyon {
 
     fn on_filter_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if matches!(ev.key, Key::Enter) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-            if self.terms().is_empty() {
+            if self.filter_state().terms.is_empty() {
                 self.close_filter();
                 self.focus_content(tx);
-            } else if let Some(first) = self.rows().into_iter().next() {
+            } else if let Some(first) = self.row_selection(0) {
                 self.select(first, tx);
             }
             return true;
@@ -1335,286 +1416,318 @@ impl Brouyon {
         viewport_w < 45.0 * self.config.rem_px(self.desktop.text_scale)
     }
 
-    fn render_sidebar(&self, ui: &Ui<'_>, viewport_w: f32, fullscreen: bool) -> El {
-        let t = ui.theme;
-        let in_trash = self.selection.in_trash();
+    fn render_sidebar(
+        &self,
+        ui: &Ui<'_>,
+        viewport_w: f32,
+        fullscreen: bool,
+        today: chrono::NaiveDate,
+    ) -> El {
         let narrow = self.is_narrow(viewport_w);
-        let buttons = title_bar::buttons_width(fullscreen);
-        let mut width = ui.rems(if narrow { 11.25 } else { 20.0 });
-        if narrow && let Some(buttons) = buttons {
-            width += buttons - ui.rems(0.75);
-        }
+        let in_trash = self.selection.in_trash();
+        let FilterState {
+            terms,
+            indices: filtered,
+            rev: filter_rev,
+        } = self.filter_state();
+        let sidebar_version = (
+            (narrow, fullscreen, in_trash, self.window_focused),
+            (self.list_rev, self.notes.len(), self.trash.len()),
+            &self.selection,
+            (
+                self.filter_open,
+                filter_rev,
+                self.filter_open.then_some(&self.filter),
+            ),
+            today,
+            ui.version(),
+        );
+        memo("brouyon-sidebar", sidebar_version, || {
+            let t = ui.theme;
+            let buttons = title_bar::buttons_width(fullscreen);
+            let mut width = ui.rems(if narrow { 11.25 } else { 20.0 });
+            if narrow && let Some(buttons) = buttons {
+                width += buttons - ui.rems(0.75);
+            }
 
-        let tabs = row()
-            .key("note-tabs")
-            .role("tablist")
-            .h_full()
-            .ml(-ui.rems(TAB_PADDING))
-            .child(
-                ui.panel_tab("notes-tab", "Notes", self.notes.len(), !in_trash, true)
-                    .on_press_tx(|s: &mut Self, tx: &mut Tx| s.show_notes(tx)),
-            )
-            .child({
-                let enabled = in_trash || !self.trash.is_empty();
-                let mut tab =
-                    ui.panel_tab("trash-tab", "Trash", self.trash.len(), in_trash, enabled);
-                if enabled {
-                    tab = tab.on_press_tx(|s: &mut Self, tx: &mut Tx| s.show_trash(tx));
-                }
-                tab
-            });
+            let tabs = row()
+                .key("note-tabs")
+                .role("tablist")
+                .h_full()
+                .ml(-ui.rems(TAB_PADDING))
+                .child(
+                    ui.panel_tab("notes-tab", "Notes", self.notes.len(), !in_trash, true)
+                        .on_press_tx(|s: &mut Self, tx: &mut Tx| s.show_notes(tx)),
+                )
+                .child({
+                    let enabled = in_trash || !self.trash.is_empty();
+                    let mut tab =
+                        ui.panel_tab("trash-tab", "Trash", self.trash.len(), in_trash, enabled);
+                    if enabled {
+                        tab = tab.on_press_tx(|s: &mut Self, tx: &mut Tx| s.show_trash(tx));
+                    }
+                    tab
+                });
 
-        let new_note = ui
-            .icon_button(
-                "new-note",
-                &icons::PLUS,
-                "New note",
-                &format!("New note ({})", shortcuts::NEW_NOTE),
-                false,
-            )
-            .on_press_tx(|s: &mut Self, tx: &mut Tx| s.select(Selection::Blank, tx));
-
-        let mut header_actions = row().center_y();
-        if !narrow {
-            header_actions = header_actions.child(
-                ui.icon_button(
-                    "find-note",
-                    &icons::SEARCH,
-                    "Find a note",
-                    &format!("Find a note ({})", shortcuts::FIND_NOTE),
+            let new_note = ui
+                .icon_button(
+                    "new-note",
+                    &icons::PLUS,
+                    "New note",
+                    &format!("New note ({})", shortcuts::NEW_NOTE),
                     false,
                 )
-                .on_press_tx(|s: &mut Self, tx: &mut Tx| s.open_filter(tx)),
-            );
-        }
-        header_actions = header_actions.child(new_note);
+                .on_press_tx(|s: &mut Self, tx: &mut Tx| s.select(Selection::Blank, tx));
 
-        let mut header = row()
-            .h(ui.rems(BAR_HEIGHT))
-            .w_full()
-            .center_y()
-            .justify_between()
-            .pl(if buttons.is_some() {
-                0.0
-            } else {
-                ui.rems(0.75)
-            })
-            .pr(ui.rems(0.125))
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.divider());
+            let mut header_actions = row().center_y();
+            if !narrow {
+                header_actions = header_actions.child(
+                    ui.icon_button(
+                        "find-note",
+                        &icons::SEARCH,
+                        "Find a note",
+                        &format!("Find a note ({})", shortcuts::FIND_NOTE),
+                        false,
+                    )
+                    .on_press_tx(|s: &mut Self, tx: &mut Tx| s.open_filter(tx)),
+                );
+            }
+            header_actions = header_actions.child(new_note);
 
-        if let Some(buttons) = buttons {
-            header = header.child(title_bar::drag_area().w(buttons).h_full());
-        }
-        header = header.child(tabs);
-        if buttons.is_some() {
-            header = header.child(title_bar::drag_area().grow(1.0).h_full());
-        }
-        header = header.child(header_actions);
-
-        let mut sidebar_col = col()
-            .w_full()
-            .h_full()
-            .border_sides([0.0, 1.0, 0.0, 0.0], t.divider())
-            .child(header);
-
-        if self.filter_open {
-            let filter_field = row()
+            let mut header = row()
+                .h(ui.rems(BAR_HEIGHT))
                 .w_full()
                 .center_y()
-                .gap(ui.rems(0.375))
-                .px(ui.rems(0.5))
-                .py(ui.rems(0.25))
-                .radius(ui.corners.md)
-                .border(1.0, t.control_border())
-                .fill(t.normal_fill())
-                .child(icon(&icons::SEARCH, ui.rems(0.875)).color(t.secondary))
-                .child(
-                    text_input(&self.filter, ui.font(0.75))
-                        .key("note-filter")
-                        .label("Find a note")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .single_line()
-                        .select_all_on_focus(true)
-                        .color(t.foreground)
-                        .placeholder("Find", t.placeholder())
-                        .caret_color(t.foreground)
-                        .selection_color(t.editor_selection())
-                        .on_edit(|s: &mut Self| &mut s.filter)
-                        .on_input_change(|s: &mut Self, tx: &mut Tx| {
-                            s.restart_idle_timer(tx);
-                            let terms = s.terms();
-                            if terms != s.listed_for {
-                                if !terms.is_empty() {
+                .justify_between()
+                .pl(if buttons.is_some() {
+                    0.0
+                } else {
+                    ui.rems(0.75)
+                })
+                .pr(ui.rems(0.125))
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.divider());
+
+            if let Some(buttons) = buttons {
+                header = header.child(title_bar::drag_area().w(buttons).h_full());
+            }
+            header = header.child(tabs);
+            if buttons.is_some() {
+                header = header.child(title_bar::drag_area().grow(1.0).h_full());
+            }
+            header = header.child(header_actions);
+
+            let mut sidebar_col = col()
+                .w_full()
+                .h_full()
+                .border_sides([0.0, 1.0, 0.0, 0.0], t.divider())
+                .child(header);
+
+            if self.filter_open {
+                let filter_field = row()
+                    .w_full()
+                    .center_y()
+                    .gap(ui.rems(0.375))
+                    .px(ui.rems(0.5))
+                    .py(ui.rems(0.25))
+                    .radius(ui.corners.md)
+                    .border(1.0, t.control_border())
+                    .fill(t.normal_fill())
+                    .child(icon(&icons::SEARCH, ui.rems(0.875)).color(t.secondary))
+                    .child(
+                        text_input(&self.filter, ui.font(0.75))
+                            .key("note-filter")
+                            .label("Find a note")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .single_line()
+                            .select_all_on_focus(true)
+                            .color(t.foreground)
+                            .placeholder("Find", t.placeholder())
+                            .caret_color(t.foreground)
+                            .selection_color(t.editor_selection())
+                            .on_edit(|s: &mut Self| &mut s.filter)
+                            .on_input_change(|s: &mut Self, tx: &mut Tx| {
+                                s.restart_idle_timer(tx);
+                                let prev_terms = Arc::clone(&s.filter_cache.borrow().terms);
+                                let filter = s.filter_state();
+                                if filter.terms != prev_terms && !filter.terms.is_empty() {
                                     tx.scroll_to_y("note-list-scroll", 0.0);
                                 }
-                                s.listed_for = terms;
-                            }
-                        })
-                        .on_input_key(|s: &mut Self, ev, tx| s.on_filter_key(ev, tx)),
+                            })
+                            .on_input_key(|s: &mut Self, ev, tx| s.on_filter_key(ev, tx)),
+                    );
+                sidebar_col = sidebar_col.child(
+                    el().w_full()
+                        .padding(ui.rems(0.375))
+                        .border_sides([0.0, 0.0, 1.0, 0.0], t.divider())
+                        .child(filter_field),
                 );
-            sidebar_col = sidebar_col.child(
-                el().w_full()
-                    .padding(ui.rems(0.375))
-                    .border_sides([0.0, 0.0, 1.0, 0.0], t.divider())
-                    .child(filter_field),
-            );
-        }
+            }
 
-        let terms = self.terms();
-        let source = if in_trash { &self.trash } else { &self.notes };
-        let has_blank = !in_trash && self.selection == Selection::Blank && terms.is_empty();
-        let filtered: Option<Arc<[usize]>> = if terms.is_empty() {
-            None
-        } else {
-            Some(
-                source
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, note)| note.matches(&terms))
-                    .map(|(i, _)| i)
-                    .collect(),
-            )
-        };
-        let count = match &filtered {
-            Some(indices) => indices.len(),
-            None => usize::from(has_blank) + source.len(),
-        };
-        let nothing_found = count == 0 && !terms.is_empty();
-        let list_body = if nothing_found {
-            el().key("note-list")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .px(ui.rems(0.75))
-                .py(ui.rems(1.0))
-                .child(text("Nothing found").font(ui.font(0.75)).color(t.secondary))
-        } else {
-            let row_height = ui.rems(3.25);
-            let rem = ui.rem;
-            let theme_copy = t.clone();
-            let corners = ui.corners;
-            let active_window = self.window_focused;
-            let now = chrono::Local::now();
-            let filtered_for_key = filtered.clone();
-            let filtered_for_build = filtered;
-            let terms_for_build = terms;
-            let list_version = (
-                self.list_rev,
-                count,
-                self.selection.clone(),
-                terms_for_build.clone(),
-                active_window,
-                rem.to_bits(),
-                theme_copy.accent,
-                theme_copy.foreground,
-            );
-            let row_pitch = row_height + ui.rems(ROW_GAP);
-            col()
-                .key("note-list-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .key("note-list")
-                        .w_full()
-                        .growth(GrowthSpec::default())
-                        .virtual_rows_version(list_version)
-                        .virtual_rows(
-                            count,
-                            row_pitch,
-                            move |s: &Self, idx| {
-                                let suffix = match s.row_note(
+            let source = self.active_list();
+            let has_blank = self.has_blank_row(terms.is_empty());
+            let count = match &filtered {
+                Some(indices) => indices.len(),
+                None => usize::from(has_blank) + source.len(),
+            };
+            let nothing_found = count == 0 && !terms.is_empty();
+            let list_body = if nothing_found {
+                el().key("note-list")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .px(ui.rems(0.75))
+                    .py(ui.rems(1.0))
+                    .child(text("Nothing found").font(ui.font(0.75)).color(t.secondary))
+            } else {
+                let row_height = ui.rems(3.25);
+                let rem = ui.rem;
+                let theme_copy = *t;
+                let corners = ui.corners;
+                let active_window = self.window_focused;
+                let list_rev = self.list_rev;
+                let filtered_for_key = filtered.clone();
+                let filtered_for_build = filtered;
+                let terms_for_build = terms;
+                let keys_version = (list_rev, in_trash, has_blank, filter_rev);
+                let row_pitch = row_height + ui.rems(ROW_GAP);
+                col()
+                    .key("note-list-scroll")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("note-list")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows_version(keys_version)
+                            .virtual_overscan(0.75, 0.35)
+                            .virtual_rows(
+                                count,
+                                row_pitch,
+                                move |s: &Self, idx| match s.row_note(
                                     in_trash,
                                     has_blank,
                                     filtered_for_key.as_deref(),
                                     idx,
                                 ) {
-                                    Some(Some(note)) => note.id.as_str(),
-                                    Some(None) => "blank",
-                                    None => "missing",
-                                };
-                                Cow::Owned(format!("note-row-{idx}-{suffix}"))
-                            },
-                            move |s: &Self, idx| {
-                                let Some(note) = s.row_note(
-                                    in_trash,
-                                    has_blank,
-                                    filtered_for_build.as_deref(),
-                                    idx,
-                                ) else {
-                                    return el();
-                                };
-                                let row_ui = Ui::new(rem, &theme_copy, corners);
-                                s.render_row(
-                                    idx,
-                                    count,
-                                    in_trash,
-                                    note,
-                                    row_height,
-                                    &terms_for_build,
-                                    now,
-                                    active_window,
-                                    &row_ui,
-                                )
-                            },
-                        ),
+                                    Some(Some(note)) => Cow::Borrowed(note.id.as_str()),
+                                    Some(None) => Cow::Borrowed(".blank"),
+                                    None => Cow::Borrowed(".missing"),
+                                },
+                                move |s: &Self, idx| {
+                                    let Some(note) = s.row_note(
+                                        in_trash,
+                                        has_blank,
+                                        filtered_for_build.as_deref(),
+                                        idx,
+                                    ) else {
+                                        return el();
+                                    };
+                                    let selected = match (&s.selection, note) {
+                                        (Selection::Blank, None) => !in_trash,
+                                        (Selection::Note(id), Some(note)) => {
+                                            !in_trash && *id == note.id
+                                        }
+                                        (Selection::Trashed(id), Some(note)) => {
+                                            in_trash && *id == note.id
+                                        }
+                                        _ => false,
+                                    };
+                                    let preview: Cow<'_, str> = match note {
+                                        Some(note) if !note.title.is_empty() => {
+                                            note.found_line(&terms_for_build).map_or(
+                                                Cow::Borrowed(note.preview.as_str()),
+                                                Cow::Owned,
+                                            )
+                                        }
+                                        _ => Cow::Borrowed(""),
+                                    };
+                                    let row_id = note.map_or(".blank", |n| n.id.as_str());
+                                    let row_version = (
+                                        (
+                                            idx,
+                                            idx + 1 == count,
+                                            selected,
+                                            selected && active_window,
+                                        ),
+                                        (in_trash, list_rev, preview.as_ref(), today),
+                                        (rem.to_bits(), corners.bits(), theme_copy),
+                                    );
+                                    memo(row_id, row_version, || {
+                                        let row_ui = Ui::new(rem, &theme_copy, corners);
+                                        s.render_row(
+                                            idx,
+                                            count,
+                                            in_trash,
+                                            note,
+                                            selected,
+                                            row_height,
+                                            preview.as_ref(),
+                                            today,
+                                            active_window,
+                                            &row_ui,
+                                        )
+                                    })
+                                },
+                            ),
+                    )
+                    .scroll_bar_styled(ui.scroll_bar().row_pitch(row_pitch))
+            };
+
+            let settings_btn = ui
+                .icon_button(
+                    "settings",
+                    &icons::SETTINGS,
+                    "Settings",
+                    &format!("Settings ({})", shortcuts::SETTINGS),
+                    true,
                 )
-                .scroll_bar_styled(ui.scroll_bar().row_pitch(row_pitch))
-        };
+                .on_press_tx(|s: &mut Self, tx: &mut Tx| s.open_settings(tx));
 
-        let settings_btn = ui
-            .icon_button(
-                "settings",
-                &icons::SETTINGS,
-                "Settings",
-                &format!("Settings ({})", shortcuts::SETTINGS),
-                true,
-            )
-            .on_press_tx(|s: &mut Self, tx: &mut Tx| s.open_settings(tx));
+            let mut footer = row()
+                .h(ui.rems(BAR_HEIGHT))
+                .w_full()
+                .center_y()
+                .justify_between()
+                .pl(if MAC { ui.bar_inset() } else { ui.rems(0.0625) })
+                .pr(ui.rems(0.5))
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.divider())
+                .child(settings_btn);
 
-        let mut footer = row()
-            .h(ui.rems(BAR_HEIGHT))
-            .w_full()
-            .center_y()
-            .justify_between()
-            .pl(if MAC { ui.bar_inset() } else { ui.rems(0.0625) })
-            .pr(ui.rems(0.5))
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.divider())
-            .child(settings_btn);
+            if in_trash {
+                footer = footer.child(
+                    ui.button_base(
+                        "empty-trash",
+                        "Empty Trash",
+                        ButtonVariant::Outline,
+                        false,
+                        false,
+                    )
+                    .h(ui.rems(BAR_BUTTON_HEIGHT))
+                    .radius(ui.bar_button_radius())
+                    .on_press(|s: &mut Self| s.ask(Confirm::EmptyTrash)),
+                );
+            }
 
-        if in_trash {
-            footer = footer.child(
-                ui.button_base(
-                    "empty-trash",
-                    "Empty Trash",
-                    ButtonVariant::Outline,
-                    false,
-                    false,
-                )
-                .h(ui.rems(BAR_BUTTON_HEIGHT))
-                .radius(ui.bar_button_radius())
-                .on_press(|s: &mut Self| s.ask(Confirm::EmptyTrash)),
-            );
-        }
+            sidebar_col = sidebar_col.child(list_body).child(footer);
 
-        sidebar_col = sidebar_col.child(list_body).child(footer);
-
-        if MAC {
-            el().w(width)
-                .h_full()
-                .child(
-                    el().absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .system_material(SystemMaterial::Sidebar),
-                )
-                .child(sidebar_col.fill(t.background.alpha(macos::sidebar_opacity(t))))
-        } else {
-            sidebar_col.w(width)
-        }
+            if MAC {
+                el().w(width)
+                    .h_full()
+                    .child(
+                        el().absolute(0.0, 0.0)
+                            .w_full()
+                            .h_full()
+                            .system_material(SystemMaterial::Sidebar),
+                    )
+                    .child(sidebar_col.fill(t.background.alpha(macos::sidebar_opacity(t))))
+            } else {
+                sidebar_col.w(width)
+            }
+        })
     }
 
     fn row_note(
@@ -1644,32 +1757,18 @@ impl Brouyon {
         count: usize,
         in_trash: bool,
         note: Option<&Note>,
+        selected: bool,
         height: f32,
-        terms: &[String],
-        now: chrono::DateTime<chrono::Local>,
+        preview: &str,
+        today: chrono::NaiveDate,
         active_window: bool,
         ui: &Ui<'_>,
     ) -> El {
         let t = ui.theme;
-        let selected = match (&self.selection, note) {
-            (Selection::Blank, None) => !in_trash,
-            (Selection::Note(id), Some(note)) => !in_trash && *id == note.id,
-            (Selection::Trashed(id), Some(note)) => in_trash && *id == note.id,
-            _ => false,
-        };
-        let (title, date, preview) = match note {
-            Some(note) if note.title.is_empty() => (
-                "Untitled".to_owned(),
-                format_date(note.modified, now),
-                String::new(),
-            ),
-            Some(note) => (
-                note.title.clone(),
-                format_date(note.modified, now),
-                note.found_line(terms)
-                    .unwrap_or_else(|| note.preview.clone()),
-            ),
-            None => ("New note".to_owned(), String::new(), String::new()),
+        let (title, date): (&str, Cow<'static, str>) = match note {
+            Some(note) if note.title.is_empty() => ("Untitled", format_date(note.modified, today)),
+            Some(note) => (note.title.as_str(), format_date(note.modified, today)),
+            None => ("New note", Cow::Borrowed("")),
         };
 
         let colors = row_colors(t, selected, active_window);
@@ -1696,7 +1795,11 @@ impl Brouyon {
             .center_y()
             .gap(ui.rems(0.5))
             .child(title_el)
-            .child(text(date).font(ui.font(0.6875)).color(colors.detail));
+            .child(
+                text(date.as_ref())
+                    .font(ui.font(0.6875))
+                    .color(colors.detail),
+            );
 
         let mut inner = col()
             .key(format!("note-row-{row_idx}"))
@@ -1740,70 +1843,78 @@ impl Brouyon {
             .child(inner)
     }
 
-    fn render_editor_pane(&self, ui: &Ui<'_>, viewport_w: f32) -> El {
+    fn decorations_for(&self, theme: &Theme) -> markdown::Decorations {
+        if self.editor.text != self.seen {
+            return markdown::decorations(&self.editor.text, theme);
+        }
+        let colors = [theme.secondary, theme.accent, theme.success];
+        let mut cache = self.decorations_cache.borrow_mut();
+        if cache.parsed_rev != self.parsed_rev || cache.colors != colors {
+            cache.parsed_rev = self.parsed_rev;
+            cache.colors = colors;
+            cache.decorations = markdown::decorations_from(&self.parsed, theme);
+        }
+        cache.decorations.clone()
+    }
+
+    fn render_editor_pane(&self, ui: &Ui<'_>, viewport_w: f32, today: chrono::NaiveDate) -> El {
         let t = ui.theme;
-        let dec = if self.editor.text == self.seen {
-            markdown::decorations_from(&self.parsed, t)
-        } else {
-            markdown::decorations(&self.editor.text, t)
-        };
         let readonly = self.selection.in_trash();
-
-        let editor_field = text_input(&self.editor, ui.font(0.875))
-            .key("note-editor")
-            .label("Note")
-            .w_full()
-            .min_h(ui.rems(12.0))
-            .color(t.foreground)
-            .placeholder("Start typing…", t.placeholder())
-            .caret_color(t.foreground)
-            .selection_color(t.editor_selection())
-            .return_inserts_newline(true)
-            .read_only(readonly)
-            .wrap()
-            .spans(dec.spans)
-            .strikes(dec.strikes)
-            .on_edit(|s: &mut Self| &mut s.editor)
-            .on_input_change(|s: &mut Self, tx: &mut Tx| {
-                s.check_editor_changed(tx);
-            })
-            .on_input_key(|s: &mut Self, ev, tx| s.on_editor_key(ev, tx));
-
-        let editor_bar = if title_bar::DRAWN {
-            ui.scroll_bar().track_offset(ui.rems(1.25), 0.0)
-        } else {
-            ui.scroll_bar()
-        };
-        let mut editor_area = col()
-            .key("editor-scroll")
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .pl(ui.rems(1.5))
-            .pt(ui.rems(1.25))
-            .pr(ui.rems(NOTE_RIGHT))
-            .pb(ui.rems(1.25))
-            .scroll(ScrollSpec::default())
-            .on_press_tx(|s: &mut Self, tx: &mut Tx| {
-                s.restart_idle_timer(tx);
-                s.focus_content(tx);
-            })
-            .child(editor_field)
-            .scroll_bar_styled(editor_bar);
-
-        if title_bar::DRAWN {
-            editor_area = el()
-                .grow(1.0)
-                .min_h(0.0)
+        let editor_version = (&self.editor, readonly, ui.version());
+        let editor_area = memo("brouyon-editor-area", editor_version, || {
+            let dec = self.decorations_for(t);
+            let editor_field = text_input(&self.editor, ui.font(0.875))
+                .key("note-editor")
+                .label("Note")
                 .w_full()
-                .child(editor_area.w_full().h_full())
-                .child(
+                .min_h(ui.rems(12.0))
+                .color(t.foreground)
+                .placeholder("Start typing…", t.placeholder())
+                .caret_color(t.foreground)
+                .selection_color(t.editor_selection())
+                .return_inserts_newline(true)
+                .read_only(readonly)
+                .wrap()
+                .spans(dec.spans)
+                .strikes(dec.strikes)
+                .on_edit(|s: &mut Self| &mut s.editor)
+                .on_input_change(|s: &mut Self, tx: &mut Tx| {
+                    s.check_editor_changed(tx);
+                })
+                .on_input_key(|s: &mut Self, ev, tx| s.on_editor_key(ev, tx));
+
+            let editor_bar = if title_bar::DRAWN {
+                ui.scroll_bar().track_offset(ui.rems(1.25), 0.0)
+            } else {
+                ui.scroll_bar()
+            };
+            let scroll = col()
+                .key("editor-scroll")
+                .w_full()
+                .h_full()
+                .pl(ui.rems(1.5))
+                .pt(ui.rems(1.25))
+                .pr(ui.rems(NOTE_RIGHT))
+                .pb(ui.rems(1.25))
+                .scroll(ScrollSpec::default())
+                .on_press_tx(|s: &mut Self, tx: &mut Tx| {
+                    s.restart_idle_timer(tx);
+                    s.focus_content(tx);
+                })
+                .child(editor_field)
+                .scroll_bar_styled(editor_bar);
+
+            let mut wrap = el().grow(1.0).min_h(0.0).w_full().child(scroll);
+            if title_bar::DRAWN {
+                wrap = wrap.child(
                     title_bar::drag_area()
                         .absolute(0.0, 0.0)
                         .w_full()
                         .h(ui.rems(1.25)),
                 );
-        }
+            }
+            wrap
+        });
 
         col()
             .grow(1.0)
@@ -1811,146 +1922,161 @@ impl Brouyon {
             .h_full()
             .fill(desktop::content_background(t))
             .child(editor_area)
-            .child(self.render_status_strip(ui, viewport_w))
+            .child(self.render_status_strip(ui, viewport_w, today))
     }
 
-    fn render_status_strip(&self, ui: &Ui<'_>, viewport_w: f32) -> El {
-        let t = ui.theme;
+    fn render_status_strip(&self, ui: &Ui<'_>, viewport_w: f32, today: chrono::NaiveDate) -> El {
         let narrow = self.is_narrow(viewport_w);
-        let problem = self.problem.as_deref().or(self.settings_problem.as_deref());
-
-        let status = match (
-            problem,
-            self.notice.as_deref(),
-            self.copied,
+        let status_version = (
+            (narrow, self.copy_menu_open, self.words),
+            (
+                self.problem.as_deref(),
+                self.settings_problem.as_deref(),
+                self.notice.as_deref(),
+            ),
+            (self.copied, self.config.copy_as),
             &self.selection,
-        ) {
-            (Some(problem), ..) => text(problem)
-                .key("status-problem")
-                .font(ui.font(0.6875))
-                .color(t.danger)
-                .truncate(),
-            (None, Some(notice), ..) => text(notice)
-                .key("status-notice")
-                .font(ui.font(0.6875))
-                .color(t.secondary)
-                .truncate(),
-            (None, None, Some(format), _) => text(format!("Copied as {}", format.label()))
-                .key("status-copied")
-                .font(ui.font(0.6875))
-                .color(t.secondary)
-                .truncate(),
-            (None, None, None, Selection::Note(_)) => match &self.loaded {
-                Some(loaded) => text(format!(
-                    "Saved · {}",
-                    format_date(loaded.modified, chrono::Local::now())
-                ))
-                .key("status-saved")
-                .font(ui.font(0.6875))
-                .color(t.secondary)
-                .truncate(),
-                None => el().key("status-empty"),
-            },
-            (None, None, None, Selection::Trashed(_)) => text("In the Trash")
-                .key("status-trashed")
-                .font(ui.font(0.6875))
-                .color(t.secondary)
-                .truncate(),
-            _ => el().key("status-empty"),
-        };
+            (self.loaded.as_ref().map(|loaded| loaded.modified), today),
+            ui.version(),
+        );
+        memo("brouyon-status-strip", status_version, || {
+            let t = ui.theme;
+            let problem = self.problem.as_deref().or(self.settings_problem.as_deref());
 
-        let show_copy = match self.selection {
-            Selection::Blank => false,
-            Selection::Note(_) => true,
-            Selection::Trashed(_) => !narrow,
-        };
-        let noted = self.selection != Selection::Blank;
+            let status = match (
+                problem,
+                self.notice.as_deref(),
+                self.copied,
+                &self.selection,
+            ) {
+                (Some(problem), ..) => text(problem)
+                    .key("status-problem")
+                    .font(ui.font(0.6875))
+                    .color(t.danger)
+                    .truncate(),
+                (None, Some(notice), ..) => text(notice)
+                    .key("status-notice")
+                    .font(ui.font(0.6875))
+                    .color(t.secondary)
+                    .truncate(),
+                (None, None, Some(format), _) => text(format!("Copied as {}", format.label()))
+                    .key("status-copied")
+                    .font(ui.font(0.6875))
+                    .color(t.secondary)
+                    .truncate(),
+                (None, None, None, Selection::Note(_)) => match &self.loaded {
+                    Some(loaded) => {
+                        text(format!("Saved · {}", format_date(loaded.modified, today)))
+                            .key("status-saved")
+                            .font(ui.font(0.6875))
+                            .color(t.secondary)
+                            .truncate()
+                    }
+                    None => el().key("status-empty"),
+                },
+                (None, None, None, Selection::Trashed(_)) => text("In the Trash")
+                    .key("status-trashed")
+                    .font(ui.font(0.6875))
+                    .color(t.secondary)
+                    .truncate(),
+                _ => el().key("status-empty"),
+            };
 
-        let mut left = row().grow(1.0).min_w(0.0).center_y().gap(ui.rems(0.75));
-        if show_copy {
-            left = left.child(self.render_copy_buttons(ui));
-        }
-        left = left.child(status);
+            let show_copy = match self.selection {
+                Selection::Blank => false,
+                Selection::Note(_) => true,
+                Selection::Trashed(_) => !narrow,
+            };
+            let noted = self.selection != Selection::Blank;
 
-        let mut actions = row().center_y().gap(ui.rems(0.25));
-        match self.selection.clone() {
-            Selection::Note(_) => {
-                actions = actions.child(
-                    ui.icon_button(
-                        "move-to-trash",
-                        &icons::TRASH,
-                        "Move to Trash",
-                        &format!("Move to Trash ({})", shortcuts::MOVE_TO_TRASH),
-                        true,
-                    )
-                    .on_press_tx(|s: &mut Self, tx: &mut Tx| s.move_to_trash(tx)),
+            let mut left = row().grow(1.0).min_w(0.0).center_y().gap(ui.rems(0.75));
+            if show_copy {
+                left = left.child(self.render_copy_buttons(ui));
+            }
+            left = left.child(status);
+
+            let mut actions = row().center_y().gap(ui.rems(0.25));
+            match self.selection.clone() {
+                Selection::Note(_) => {
+                    actions = actions.child(
+                        ui.icon_button(
+                            "move-to-trash",
+                            &icons::TRASH,
+                            "Move to Trash",
+                            &format!("Move to Trash ({})", shortcuts::MOVE_TO_TRASH),
+                            true,
+                        )
+                        .on_press_tx(|s: &mut Self, tx: &mut Tx| s.move_to_trash(tx)),
+                    );
+                }
+                Selection::Trashed(id) => {
+                    let restore_id = id.clone();
+                    actions = actions
+                        .child(
+                            ui.button_base(
+                                "restore",
+                                "Restore",
+                                ButtonVariant::Secondary,
+                                false,
+                                false,
+                            )
+                            .h(ui.rems(BAR_BUTTON_HEIGHT))
+                            .radius(ui.bar_button_radius())
+                            .on_press_tx(
+                                move |s: &mut Self, tx: &mut Tx| {
+                                    s.restore(restore_id.clone(), tx);
+                                },
+                            ),
+                        )
+                        .child(
+                            ui.button_base(
+                                "delete-forever",
+                                "Delete forever",
+                                ButtonVariant::Danger,
+                                false,
+                                false,
+                            )
+                            .h(ui.rems(BAR_BUTTON_HEIGHT))
+                            .radius(ui.bar_button_radius())
+                            .on_press(move |s: &mut Self| {
+                                s.ask_to_delete_forever(id.clone());
+                            }),
+                        );
+                }
+                Selection::Blank => {}
+            }
+
+            let mut right =
+                row()
+                    .center_y()
+                    .gap(ui.rems(0.5))
+                    .pr(if !noted { ui.rems(0.625) } else { 0.0 });
+            if !narrow && (noted || self.words > 0) {
+                let label = match self.words {
+                    1 => "1 word".to_owned(),
+                    n => format!("{n} words"),
+                };
+                right = right.child(
+                    text(label)
+                        .key("word-count")
+                        .font(ui.font(0.6875))
+                        .color(t.secondary),
                 );
             }
-            Selection::Trashed(id) => {
-                let restore_id = id.clone();
-                actions = actions
-                    .child(
-                        ui.button_base(
-                            "restore",
-                            "Restore",
-                            ButtonVariant::Secondary,
-                            false,
-                            false,
-                        )
-                        .h(ui.rems(BAR_BUTTON_HEIGHT))
-                        .radius(ui.bar_button_radius())
-                        .on_press_tx(move |s: &mut Self, tx: &mut Tx| {
-                            s.restore(restore_id.clone(), tx);
-                        }),
-                    )
-                    .child(
-                        ui.button_base(
-                            "delete-forever",
-                            "Delete forever",
-                            ButtonVariant::Danger,
-                            false,
-                            false,
-                        )
-                        .h(ui.rems(BAR_BUTTON_HEIGHT))
-                        .radius(ui.bar_button_radius())
-                        .on_press(move |s: &mut Self| {
-                            s.ask_to_delete_forever(id.clone());
-                        }),
-                    );
-            }
-            Selection::Blank => {}
-        }
+            right = right.child(actions);
 
-        let mut right =
             row()
+                .h(ui.rems(BAR_HEIGHT))
+                .w_full()
                 .center_y()
-                .gap(ui.rems(0.5))
-                .pr(if !noted { ui.rems(0.625) } else { 0.0 });
-        if !narrow && (noted || self.words > 0) {
-            let label = match self.words {
-                1 => "1 word".to_owned(),
-                n => format!("{n} words"),
-            };
-            right = right.child(
-                text(label)
-                    .key("word-count")
-                    .font(ui.font(0.6875))
-                    .color(t.secondary),
-            );
-        }
-        right = right.child(actions);
-
-        row()
-            .h(ui.rems(BAR_HEIGHT))
-            .w_full()
-            .center_y()
-            .justify_between()
-            .gap(ui.rems(0.75))
-            .pl(ui.rems(if show_copy { 0.8125 } else { 1.5 }))
-            .pr(if MAC { ui.bar_inset() } else { ui.rems(0.125) })
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.divider())
-            .child(left)
-            .child(right)
+                .justify_between()
+                .gap(ui.rems(0.75))
+                .pl(ui.rems(if show_copy { 0.8125 } else { 1.5 }))
+                .pr(if MAC { ui.bar_inset() } else { ui.rems(0.125) })
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.divider())
+                .child(left)
+                .child(right)
+        })
     }
 
     fn render_copy_buttons(&self, ui: &Ui<'_>) -> El {
@@ -2161,7 +2287,6 @@ pub fn view(s: &Brouyon, cx: &mut Cx<Brouyon>) -> El {
         cx.system_dark(),
         accent,
         &s.desktop.omarchy_theme,
-        s.desktop.font.as_deref(),
     );
     let corners = desktop::corners(&s.desktop);
     let ui = Ui::new(rem, &active_theme, corners);
@@ -2172,6 +2297,7 @@ pub fn view(s: &Brouyon, cx: &mut Cx<Brouyon>) -> El {
 
     let (viewport_w, viewport_h) = cx.window_size();
     let fullscreen = cx.is_full_screen();
+    let today = chrono::Local::now().date_naive();
 
     let mut root = row()
         .key("brouyon-root")
@@ -2183,8 +2309,8 @@ pub fn view(s: &Brouyon, cx: &mut Cx<Brouyon>) -> El {
             s.window_focused,
         ))
         .on_press_tx(|s: &mut Brouyon, tx: &mut Tx| s.restart_idle_timer(tx))
-        .child(s.render_sidebar(&ui, viewport_w, fullscreen))
-        .child(s.render_editor_pane(&ui, viewport_w));
+        .child(s.render_sidebar(&ui, viewport_w, fullscreen, today))
+        .child(s.render_editor_pane(&ui, viewport_w, today));
 
     if let Some(copy_menu) = s.render_copy_menu(&ui) {
         root = root.child(copy_menu);
@@ -2199,17 +2325,27 @@ pub fn view(s: &Brouyon, cx: &mut Cx<Brouyon>) -> El {
     root
 }
 
-fn format_date(time: SystemTime, now: chrono::DateTime<chrono::Local>) -> String {
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn format_date(time: SystemTime, today: chrono::NaiveDate) -> Cow<'static, str> {
     let time: chrono::DateTime<chrono::Local> = time.into();
-    let days_ago = (now.date_naive() - time.date_naive()).num_days();
+    let date = time.date_naive();
+    let days_ago = (today - date).num_days();
     if days_ago == 0 {
-        time.format("%H:%M").to_string()
+        Cow::Owned(format!("{:02}:{:02}", time.hour(), time.minute()))
     } else if days_ago == 1 {
-        "Yesterday".to_string()
-    } else if time.year() == now.year() {
-        time.format("%-d %b").to_string()
+        Cow::Borrowed("Yesterday")
+    } else if date.year() == today.year() {
+        Cow::Owned(format!("{} {}", date.day(), MONTHS[date.month0() as usize]))
     } else {
-        time.format("%-d %b %Y").to_string()
+        Cow::Owned(format!(
+            "{} {} {}",
+            date.day(),
+            MONTHS[date.month0() as usize],
+            date.year()
+        ))
     }
 }
 
@@ -2283,7 +2419,6 @@ impl Brouyon {
     pub fn open_find_for_test(&mut self, query: &str) {
         self.filter_open = true;
         self.filter = TextEdit::new(query);
-        self.listed_for = store::terms(query);
     }
 }
 
@@ -2887,6 +3022,28 @@ pub(crate) mod tests {
             editor_thumb.rect,
             editor_area
         );
+    }
+
+    #[test]
+    fn format_date_matches_chrono_strftime_across_ranges() {
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let day = Duration::from_secs(86_400);
+        for offset_days in [0u64, 1, 5, 40, 400] {
+            let ts = SystemTime::now() - day * offset_days as u32;
+            let dt: chrono::DateTime<chrono::Local> = ts.into();
+            let days_ago = (today - dt.date_naive()).num_days();
+            let expected = if days_ago == 0 {
+                dt.format("%H:%M").to_string()
+            } else if days_ago == 1 {
+                "Yesterday".to_string()
+            } else if dt.year() == today.year() {
+                dt.format("%-d %b").to_string()
+            } else {
+                dt.format("%-d %b %Y").to_string()
+            };
+            assert_eq!(format_date(ts, today), expected);
+        }
     }
 
     #[test]

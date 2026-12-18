@@ -34,6 +34,10 @@ impl<'a> Ui<'a> {
         }
     }
 
+    pub fn version(&self) -> (u32, [u32; 3], Theme) {
+        (self.rem.to_bits(), self.corners.bits(), *self.theme)
+    }
+
     pub fn rems(&self, n: f32) -> f32 {
         n * self.rem
     }
@@ -159,6 +163,19 @@ impl<'a> Ui<'a> {
             b = b.help(tooltip);
         }
         b
+    }
+
+    pub fn icon_label_button(
+        &self,
+        key: impl Into<String>,
+        glyph: &'static Icon,
+        label: &str,
+    ) -> El {
+        let fg = self.theme.foreground;
+        self.button_base(key, "", ButtonVariant::Outline, false, false)
+            .label(label)
+            .child(icon(glyph, self.rems(0.875)).color(fg))
+            .child(text(label).font(self.font(0.75)).color(fg))
     }
 
     pub fn dialog_button(&self, key: impl Into<String>, label: &str, variant: ButtonVariant) -> El {

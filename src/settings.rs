@@ -145,7 +145,7 @@ impl SettingsState {
             .desktop
             .font
             .clone()
-            .unwrap_or_else(theme::default_mono_font);
+            .unwrap_or_else(|| theme::default_mono_font().into());
         Self {
             bridge,
             snapshot,
@@ -259,11 +259,12 @@ impl SettingsState {
             .snapshot
             .desktop
             .font
-            .clone()
-            .unwrap_or_else(theme::default_mono_font);
+            .as_deref()
+            .unwrap_or(theme::default_mono_font());
         if !MAC && desired_font != self.applied_font {
-            self.applied_font = desired_font.clone();
-            tx.set_font_families(desired_font.clone(), desired_font);
+            self.applied_font.clear();
+            self.applied_font.push_str(desired_font);
+            tx.set_font_families(desired_font.to_owned(), desired_font.to_owned());
         }
         true
     }
@@ -298,19 +299,17 @@ pub fn open_settings_window(bridge: Arc<Mutex<SettingsBridge>>) -> WindowHandle 
             .snapshot
             .config
             .rem_px(guard.snapshot.desktop.text_scale);
-        let font = guard
-            .snapshot
-            .desktop
-            .font
-            .clone()
-            .unwrap_or_else(theme::default_mono_font);
+        let font = guard.snapshot.desktop.font.clone();
         (rem, guard.main_window.clone(), font)
     };
     let width = (30.0 * rem).max(760.0);
     let height = 560.0;
 
     *PENDING_BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&bridge));
-    let font_ref: &'static str = intern_font_family(initial_font);
+    let font_ref: &'static str = match initial_font {
+        Some(font) => intern_font_family(font),
+        None => theme::default_mono_font(),
+    };
     let spec = AppSpec {
         min_size: Some((600.0, 400.0)),
         families: (font_ref, font_ref),
@@ -386,7 +385,6 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         cx.system_dark(),
         accent,
         &s.snapshot.desktop.omarchy_theme,
-        s.snapshot.desktop.font.as_deref(),
     );
     let corners = desktop::corners(&s.snapshot.desktop);
     let ui = Ui::new(rem, &active_theme, corners);
@@ -642,14 +640,7 @@ fn render_notes_page(s: &SettingsState, ui: &Ui<'_>) -> El {
     let is_default = config.notes_dir == config.default_notes_dir;
 
     let choose = ui
-        .button_base("choose-folder", "", ButtonVariant::Outline, false, false)
-        .label("Choose folder…")
-        .child(icon(&icons::FOLDER, ui.rems(0.875)).color(t.foreground))
-        .child(
-            text("Choose folder…")
-                .font(ui.font(0.75))
-                .color(t.foreground),
-        )
+        .icon_label_button("choose-folder", &icons::FOLDER, "Choose folder…")
         .on_press_tx(|s: &mut SettingsState, tx: &mut Tx| s.choose_folder(tx));
 
     let mut default_btn = ui.button_base(
@@ -664,10 +655,7 @@ fn render_notes_page(s: &SettingsState, ui: &Ui<'_>) -> El {
     }
 
     let open_btn = ui
-        .button_base("open-folder", "", ButtonVariant::Outline, false, false)
-        .label("Open folder")
-        .child(icon(&icons::EXTERNAL_LINK, ui.rems(0.875)).color(t.foreground))
-        .child(text("Open folder").font(ui.font(0.75)).color(t.foreground))
+        .icon_label_button("open-folder", &icons::EXTERNAL_LINK, "Open folder")
         .on_press_tx(move |_: &mut SettingsState, tx: &mut Tx| {
             let _ = tx.open_path(&*folder);
         });
@@ -735,10 +723,7 @@ fn render_notes_page(s: &SettingsState, ui: &Ui<'_>) -> El {
 fn render_about_page(ui: &Ui<'_>) -> El {
     let t = ui.theme;
     let source = ui
-        .button_base("source-code", "", ButtonVariant::Outline, false, false)
-        .label("Source code")
-        .child(icon(&icons::EXTERNAL_LINK, ui.rems(0.875)).color(t.foreground))
-        .child(text("Source code").font(ui.font(0.75)).color(t.foreground))
+        .icon_label_button("source-code", &icons::EXTERNAL_LINK, "Source code")
         .on_press_tx(|_: &mut SettingsState, tx: &mut Tx| {
             let _ = tx.open_url(env!("CARGO_PKG_REPOSITORY"));
         });

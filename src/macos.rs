@@ -1,5 +1,5 @@
 use crate::{
-    app::Brouyon,
+    app::{Brouyon, MenuAction},
     theme::{Appearance, Theme},
 };
 use rune::{App, Color, KeyPlatform, MenuItem, Shortcut, Tx};
@@ -37,119 +37,133 @@ pub fn accent_from(cx_accent: Color) -> Color {
     }
 }
 
-fn mac_shortcut(accel: &str) -> Shortcut {
-    Shortcut::parse_on(accel, KeyPlatform::Mac).expect("valid macOS shortcut")
+enum Entry {
+    Sep(&'static str),
+    Item(
+        Option<&'static str>,
+        &'static str,
+        &'static str,
+        &'static str,
+        fn(&mut Brouyon, &mut Tx),
+    ),
 }
 
+const MENU_ENTRIES: &[Entry] = &[
+    Entry::Item(
+        None,
+        "brouyon.settings",
+        "Settings…",
+        "cmd+,",
+        Brouyon::open_settings,
+    ),
+    Entry::Item(
+        Some("File"),
+        "brouyon.new_note",
+        "New Note",
+        "cmd+n",
+        |s, tx| s.menu_action(MenuAction::NewNote, tx),
+    ),
+    Entry::Sep("File"),
+    Entry::Item(
+        Some("File"),
+        "brouyon.copy_note",
+        "Copy Note",
+        "cmd+shift+c",
+        |s, tx| s.menu_action(MenuAction::CopyNote, tx),
+    ),
+    Entry::Item(
+        Some("File"),
+        "brouyon.move_to_trash",
+        "Move to Trash",
+        "cmd+shift+backspace",
+        |s, tx| s.menu_action(MenuAction::MoveToTrash, tx),
+    ),
+    Entry::Sep("File"),
+    Entry::Item(
+        Some("File"),
+        "brouyon.close_window",
+        "Close Window",
+        "cmd+w",
+        Brouyon::close_window,
+    ),
+    Entry::Sep("Edit"),
+    Entry::Item(
+        Some("Edit"),
+        "brouyon.find_note",
+        "Find a Note",
+        "cmd+f",
+        |s, tx| s.menu_action(MenuAction::FindNote, tx),
+    ),
+    Entry::Item(
+        Some("View"),
+        "brouyon.previous_note",
+        "Previous Note",
+        "alt+up",
+        |s, tx| s.menu_action(MenuAction::StepNote(false), tx),
+    ),
+    Entry::Item(
+        Some("View"),
+        "brouyon.next_note",
+        "Next Note",
+        "alt+down",
+        |s, tx| s.menu_action(MenuAction::StepNote(true), tx),
+    ),
+    Entry::Item(
+        Some("View"),
+        "brouyon.toggle_trash",
+        "Notes or Trash",
+        "cmd+shift+t",
+        |s, tx| s.menu_action(MenuAction::ToggleTrash, tx),
+    ),
+    Entry::Sep("View"),
+    Entry::Item(
+        Some("View"),
+        "brouyon.bigger_text",
+        "Bigger Text",
+        "cmd+=",
+        |s, tx| s.menu_action(MenuAction::StepTextSize(true), tx),
+    ),
+    Entry::Item(
+        Some("View"),
+        "brouyon.smaller_text",
+        "Smaller Text",
+        "cmd+-",
+        |s, tx| s.menu_action(MenuAction::StepTextSize(false), tx),
+    ),
+    Entry::Item(
+        Some("View"),
+        "brouyon.actual_size",
+        "Actual Size",
+        "cmd+0",
+        |s, tx| s.menu_action(MenuAction::ResetTextSize, tx),
+    ),
+    Entry::Item(
+        Some("Help"),
+        "brouyon.shortcuts",
+        "Keyboard Shortcuts",
+        "cmd+/",
+        |s, tx| s.menu_action(MenuAction::ToggleShortcuts, tx),
+    ),
+];
+
 pub fn apply_menus(app: App<Brouyon>) -> App<Brouyon> {
-    app.standard_menus()
-        .menu_item(
-            MenuItem::new("Settings…", |s: &mut Brouyon, tx: &mut Tx| {
-                s.open_settings(tx);
-            })
-            .id("brouyon.settings")
-            .key_equivalent(mac_shortcut("cmd+,")),
-        )
-        .menu_item(
-            MenuItem::new("New Note", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_new_note(tx);
-            })
-            .id("brouyon.new_note")
-            .menu("File")
-            .key_equivalent(mac_shortcut("cmd+n")),
-        )
-        .menu_item(MenuItem::separator().menu("File"))
-        .menu_item(
-            MenuItem::new("Copy Note", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_copy_note(tx);
-            })
-            .id("brouyon.copy_note")
-            .menu("File")
-            .key_equivalent(mac_shortcut("cmd+shift+c")),
-        )
-        .menu_item(
-            MenuItem::new("Move to Trash", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_move_to_trash(tx);
-            })
-            .id("brouyon.move_to_trash")
-            .menu("File")
-            .key_equivalent(mac_shortcut("cmd+shift+backspace")),
-        )
-        .menu_item(MenuItem::separator().menu("File"))
-        .menu_item(
-            MenuItem::new("Close Window", |s: &mut Brouyon, tx: &mut Tx| {
-                s.close_window(tx);
-            })
-            .id("brouyon.close_window")
-            .menu("File")
-            .key_equivalent(mac_shortcut("cmd+w")),
-        )
-        .menu_item(MenuItem::separator().menu("Edit"))
-        .menu_item(
-            MenuItem::new("Find a Note", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_find_note(tx);
-            })
-            .id("brouyon.find_note")
-            .menu("Edit")
-            .key_equivalent(mac_shortcut("cmd+f")),
-        )
-        .menu_item(
-            MenuItem::new("Previous Note", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_step_note(false, tx);
-            })
-            .id("brouyon.previous_note")
-            .menu("View")
-            .key_equivalent(mac_shortcut("alt+up")),
-        )
-        .menu_item(
-            MenuItem::new("Next Note", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_step_note(true, tx);
-            })
-            .id("brouyon.next_note")
-            .menu("View")
-            .key_equivalent(mac_shortcut("alt+down")),
-        )
-        .menu_item(
-            MenuItem::new("Notes or Trash", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_toggle_trash(tx);
-            })
-            .id("brouyon.toggle_trash")
-            .menu("View")
-            .key_equivalent(mac_shortcut("cmd+shift+t")),
-        )
-        .menu_item(MenuItem::separator().menu("View"))
-        .menu_item(
-            MenuItem::new("Bigger Text", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_increase_text_size(tx);
-            })
-            .id("brouyon.bigger_text")
-            .menu("View")
-            .key_equivalent(mac_shortcut("cmd+=")),
-        )
-        .menu_item(
-            MenuItem::new("Smaller Text", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_decrease_text_size(tx);
-            })
-            .id("brouyon.smaller_text")
-            .menu("View")
-            .key_equivalent(mac_shortcut("cmd+-")),
-        )
-        .menu_item(
-            MenuItem::new("Actual Size", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_reset_text_size(tx);
-            })
-            .id("brouyon.actual_size")
-            .menu("View")
-            .key_equivalent(mac_shortcut("cmd+0")),
-        )
-        .menu_item(
-            MenuItem::new("Keyboard Shortcuts", |s: &mut Brouyon, tx: &mut Tx| {
-                s.menu_toggle_shortcuts(tx);
-            })
-            .id("brouyon.shortcuts")
-            .menu("Help")
-            .key_equivalent(mac_shortcut("cmd+/")),
-        )
+    MENU_ENTRIES
+        .iter()
+        .fold(app.standard_menus(), |app, entry| {
+            let item = match *entry {
+                Entry::Sep(menu) => MenuItem::separator().menu(menu),
+                Entry::Item(menu, id, title, accel, handler) => {
+                    let item = MenuItem::new(title, handler).id(id).key_equivalent(
+                        Shortcut::parse_on(accel, KeyPlatform::Mac).expect("valid macOS shortcut"),
+                    );
+                    match menu {
+                        Some(name) => item.menu(name),
+                        None => item,
+                    }
+                }
+            };
+            app.menu_item(item)
+        })
 }
 
 #[cfg(test)]
@@ -165,7 +179,7 @@ mod tests {
                 let sidebar = mix_srgb(behind, theme.background, alpha);
                 for text in [theme.foreground, theme.secondary] {
                     let ratio = contrast_ratio(text, sidebar);
-                    assert!(ratio >= 4.5, "{}: {ratio:.1}:1", theme.name);
+                    assert!(ratio >= 4.5, "{:?}: {ratio:.1}:1", theme.appearance);
                 }
             }
         }
