@@ -12,7 +12,7 @@
 
 ### *A blank page whenever you need one*
 
-A small Markdown notepad for [Omarchy](https://omarchy.org), made for fast capture. Open it and type.<br/>
+A small Markdown notepad for Linux, [Omarchy](https://omarchy.org) and MacOS, made for fast capture. Open it and type.<br/>
 
 <br/>
 
