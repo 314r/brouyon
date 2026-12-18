@@ -1,0 +1,15 @@
+diff --git i/src/kept.rs w/src/kept.rs
+index c649d93..7236e34 100644
+--- i/src/kept.rs
++++ w/src/kept.rs
+@@ -19,7 +19,9 @@ pub struct Warned(());
+ 
+ impl SaveState {
+     pub fn changed(&mut self) {
+-        self.0 = State::Pending;
++        if self.0 == State::Kept {
++            self.0 = State::Pending;
++        }
+     }
+ 
+     pub fn saved(&mut self) -> Kept {

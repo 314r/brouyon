@@ -1,0 +1,13 @@
+diff --git i/Cargo.toml w/Cargo.toml
+index e563856..4364456 100644
+--- i/Cargo.toml
++++ w/Cargo.toml
+@@ -39,7 +39,7 @@ tempfile = "3"
+ image = { version = "0.25", default-features = false, features = ["png"] }
+ 
+ [patch.crates-io]
+-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
++wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "0000000000000000000000000000000000000000" }
+ naga = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+ winit = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }

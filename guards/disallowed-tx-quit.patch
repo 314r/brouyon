@@ -1,0 +1,17 @@
+diff --git i/src/app.rs w/src/app.rs
+index 5bfe62e..0acc871 100644
+--- i/src/app.rs
++++ w/src/app.rs
+@@ -704,10 +704,8 @@ impl Brouyon {
+     }
+ 
+     pub fn quit(&mut self, tx: &mut Tx) {
+-        if let Some(leave) = self.may_leave(tx) {
+-            self.close_settings_if_open();
+-            leave.quit(tx);
+-        }
++        self.close_settings_if_open();
++        tx.quit();
+     }
+ 
+     pub fn close_window(&mut self, tx: &mut Tx) {

@@ -8,19 +8,18 @@ allow = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BlueOak-1.0.0"
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]
 # binaries = ["name"]          # default: every binary in the workspace
 
-# Vendored code, icons, fonts... one block each; their texts go in LICENSES/.
-# [[component]]
-# name = "Lucide"
-# version = "0.468.0"
-# source = "https://lucide.dev"
-# spdx = "ISC"
-# files = ["LICENSES/ISC-lucide.txt"]
-# paths = ["assets/icons"]
-
 [[component]]
-# FolderWatcher in src/watch.rs is adapted from gpui-omarchy's palette watcher.
-name = "gpui-omarchy folder watcher"
+# Theme loader, corners, and FolderWatcher are adapted from gpui-omarchy.
+name = "gpui-omarchy"
 source = "https://github.com/huacnlee/gpui-omarchy"
 spdx = "MIT"
 files = ["LICENSES/MIT-gpui-omarchy.txt"]
-paths = ["src/watch.rs"]
+paths = ["src/theme.rs", "src/watch.rs"]
+
+[[component]]
+# Vector icon paths in src/icons.rs are taken from Lucide (with Feather-derived icons under MIT).
+name = "Lucide"
+source = "https://lucide.dev"
+spdx = "ISC AND MIT"
+files = ["LICENSES/ISC-lucide.txt"]
+paths = ["src/icons.rs"]

@@ -1,6 +1,6 @@
 use crate::{
     checked::{IdleDelay, NotesDir, TextPercent, TextScale},
-    store::write_atomically,
+    store::replace_settings_file_atomically,
 };
 use serde::Deserialize;
 use std::{
@@ -10,7 +10,6 @@ use std::{
 use toml_edit::DocumentMut;
 
 const DEFAULT_IDLE_MINUTES: f64 = 5.;
-/// The size gpui-omarchy's metrics assume, matching Omarchy's default text size.
 pub const BASE_REM_SIZE: f32 = 16.;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
@@ -93,16 +92,22 @@ impl Config {
     }
 
     fn resolve(file: FileConfig, path: PathBuf, data_home: &Path, home: &Path) -> Self {
-        let default_notes_dir = NotesDir::new(data_home.join("brouyon"));
+        let default_notes_dir = NotesDir::try_new(data_home.join("brouyon"))
+            .or_else(|| NotesDir::try_new(home.join(".local/share/brouyon")))
+            .unwrap_or_else(|| {
+                NotesDir::try_new(env::temp_dir().join("brouyon"))
+                    .expect("temp_dir/brouyon is an absolute path")
+            });
         let notes_dir = file
             .notes_dir
-            .filter(|dir| !dir.is_empty())
+            .filter(|dir| !dir.trim().is_empty())
             .map(|dir| match dir.strip_prefix('~') {
                 Some("") => home.to_owned(),
                 Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
                 _ => home.join(dir),
             })
-            .map_or_else(|| default_notes_dir.clone(), NotesDir::new);
+            .and_then(NotesDir::try_new)
+            .unwrap_or_else(|| default_notes_dir.clone());
         let minutes = file
             .idle_minutes
             .filter(|minutes| minutes.is_finite() && *minutes >= 0.)
@@ -123,10 +128,11 @@ impl Config {
 
     #[cfg(test)]
     pub fn for_test(notes_dir: &Path) -> Self {
+        let dir = NotesDir::try_new(notes_dir).expect("test notes_dir must be absolute");
         Self {
             path: notes_dir.join(".settings/config.toml"),
-            default_notes_dir: NotesDir::new(notes_dir),
-            notes_dir: NotesDir::new(notes_dir),
+            default_notes_dir: dir.clone(),
+            notes_dir: dir,
             idle: IdleDelay::from_minutes(5.),
             theme: ThemeMode::default(),
             text_percent: TextPercent::default(),
@@ -185,12 +191,13 @@ impl Config {
     }
 
     fn save(&self, key: &str, value: Option<toml_edit::Value>) -> io::Result<()> {
-        let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let path = resolve_symlink_target(&self.path);
         let contents = match fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
+        toml::from_str::<FileConfig>(&contents).map_err(|error| invalid(&self.path, error))?;
         let mut document: DocumentMut = contents
             .parse()
             .map_err(|error| invalid(&self.path, error))?;
@@ -211,7 +218,7 @@ impl Config {
         let dir = path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let name = path.file_name().and_then(|name| name.to_str());
-        write_atomically(dir, name.unwrap_or("config.toml"), &updated)
+        replace_settings_file_atomically(dir, name.unwrap_or("config.toml"), &updated)
     }
 }
 
@@ -250,9 +257,27 @@ pub(crate) fn home_dir() -> PathBuf {
 
 pub(crate) fn xdg_dir(variable: &str, fallback: &str, home: &Path) -> PathBuf {
     env::var_os(variable)
-        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(fallback))
+}
+
+fn resolve_symlink_target(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(target) = fs::read_link(&current) else {
+            break;
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current.parent().unwrap_or(Path::new(".")).join(target)
+        };
+    }
+    current
 }
 
 #[cfg(test)]
@@ -452,7 +477,7 @@ mod tests {
         config.set_text_percent(TextPercent::nearest(120)).unwrap();
         config.set_idle(IdleDelay::from_minutes(10.)).unwrap();
         config
-            .set_notes_dir(Some(NotesDir::new("/srv/notes")))
+            .set_notes_dir(Some(NotesDir::try_new("/srv/notes").unwrap()))
             .unwrap();
         config.set_copy_as(CopyFormat::Text).unwrap();
         assert_eq!(reloaded(&config), config);
@@ -485,7 +510,7 @@ mod tests {
     fn the_default_folder_is_stored_by_having_no_key() {
         let (_dir, mut config) = in_temp_dir(None);
         config
-            .set_notes_dir(Some(NotesDir::new("/srv/notes")))
+            .set_notes_dir(Some(NotesDir::try_new("/srv/notes").unwrap()))
             .unwrap();
         assert!(saved(&config).contains("notes_dir"));
         config.set_notes_dir(None).unwrap();
@@ -514,7 +539,7 @@ mod tests {
         ));
         config.set_theme(ThemeMode::Dark).unwrap();
         config
-            .set_notes_dir(Some(NotesDir::new("/srv/notes")))
+            .set_notes_dir(Some(NotesDir::try_new("/srv/notes").unwrap()))
             .unwrap();
         assert_eq!(
             saved(&config),
@@ -527,7 +552,11 @@ mod tests {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         let (_dir, mut config) = in_temp_dir(None);
         let folder = PathBuf::from(OsStr::from_bytes(b"/srv/not\xffutf8"));
-        assert!(config.set_notes_dir(Some(NotesDir::new(&folder))).is_err());
+        assert!(
+            config
+                .set_notes_dir(Some(NotesDir::try_new(&folder).unwrap()))
+                .is_err()
+        );
         assert_eq!(&*config.notes_dir, folder);
     }
 
@@ -546,6 +575,26 @@ mod tests {
             fs::read_to_string(&real).unwrap(),
             "# kept in a repository\nidle_minutes = 5\ntheme = \"dark\"\n"
         );
+    }
+
+    #[test]
+    fn a_dangling_symlink_config_stays_a_symlink_and_writes_target() {
+        let (dir, mut config) = in_temp_dir(None);
+        let real = dir.path().join("dotfiles/config.toml");
+        fs::create_dir_all(config.path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &config.path).unwrap();
+
+        config.set_theme(ThemeMode::Dark).unwrap();
+        assert!(fs::symlink_metadata(&config.path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "theme = \"dark\"\n");
+    }
+
+    #[test]
+    fn a_config_with_invalid_table_for_a_known_key_is_never_overwritten() {
+        let original = "[theme]\nfoo = 1\n";
+        let (_dir, mut config) = in_temp_dir(Some(original));
+        assert!(config.set_theme(ThemeMode::Dark).is_err());
+        assert_eq!(saved(&config), original);
     }
 
     #[test]

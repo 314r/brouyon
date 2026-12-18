@@ -1,26 +1,12 @@
-Mistake: before 25a48ef, a notes_dir of "~", "" or a relative folder was under whichever folder the app was launched from
-Run: cargo check --locked --quiet
-Says: expected `NotesDir`, found `PathBuf`
-
-diff --git i/src/config.rs w/src/config.rs
-index 6bf5222..e1f019c 100644
---- i/src/config.rs
-+++ w/src/config.rs
-@@ -96,13 +96,11 @@ impl Config {
-         let default_notes_dir = NotesDir::new(data_home.join("brouyon"));
-         let notes_dir = file
-             .notes_dir
--            .filter(|dir| !dir.is_empty())
--            .map(|dir| match dir.strip_prefix('~') {
--                Some("") => home.to_owned(),
--                Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
--                _ => home.join(dir),
-+            .map(|dir| match dir.strip_prefix("~/") {
-+                Some(rest) => home.join(rest),
-+                None => PathBuf::from(dir),
-             })
--            .map_or_else(|| default_notes_dir.clone(), NotesDir::new);
-+            .unwrap_or_else(|| default_notes_dir.clone());
-         let minutes = file
-             .idle_minutes
-             .filter(|minutes| minutes.is_finite() && *minutes >= 0.)
+diff --git i/src/checked.rs w/src/checked.rs
+index fca6bc3..94f12d4 100644
+--- i/src/checked.rs
++++ w/src/checked.rs
+@@ -116,6 +116,7 @@ mod tests {
+         for dir in ["", "~", "Notes", "../Notes", "/", "/srv/../etc"] {
+             assert!(NotesDir::try_new(dir).is_none(), "{dir}");
+         }
++        let _ = NotesDir::new("Notes");
+         assert_eq!(
+             &*NotesDir::try_new("/srv/notes").unwrap(),
+             Path::new("/srv/notes")

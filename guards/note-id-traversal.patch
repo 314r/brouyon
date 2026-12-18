@@ -1,0 +1,14 @@
+diff --git i/src/store.rs w/src/store.rs
+index eac9b2e..b8b20e3 100644
+--- i/src/store.rs
++++ w/src/store.rs
+@@ -1134,7 +1134,8 @@ mod tests {
+         ] {
+             assert!(NoteId::parse(bad).is_none(), "{bad:?} must be rejected");
+         }
+-        assert!(NoteId::parse("2026-12-08 10-00-00.md").is_some());
++        let (_d, s) = store();
++        let _ = s.read("../outside.md");
+     }
+ 
+     #[test]

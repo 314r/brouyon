@@ -2,181 +2,49 @@ use crate::{
     checked::{IdleDelay, NotesDir, TextPercent},
     config::{Config, CopyFormat, ThemeMode},
     desktop::{self, Desktop},
+    icons,
     kept::{self, Kept, MayLeave, SaveState, Warned},
     lists,
     look::MAC,
     macos, markdown,
-    settings::{self, SettingsWindow},
-    shortcuts::{self, primary},
+    settings::{self, SettingsBridge, SettingsSnapshot},
+    shortcuts::{self, is_primary},
     store::{self, Note, NoteId, Removed, Saved, Store},
-    title_bar::{self, BAR_HEIGHT, TitleBar},
-    watch::FolderWatcher,
+    theme::{self, Theme},
+    title_bar::{self, BAR_HEIGHT},
+    ui::{BAR_BUTTON_HEIGHT, ButtonVariant, TAB_PADDING, Ui},
+    watch::{FolderWatcher, WatchStop},
 };
 use chrono::Datelike;
-use gpui_kit::base::{
-    Tab, Tabs, VirtualListScrollHandle,
-    input::{Editor, EditorState, InputEvent, InputState, Redo},
-};
-use gpui_kit::{
-    Anchor, App, ClipboardItem, Context, DispatchPhase, Entity, Focusable, FontWeight, IntoElement,
-    MouseButton, Pixels, Render, ScrollEvent, ScrollStrategy, SharedString, Styled, Subscription,
-    Task, Window, WindowHandle, canvas, div, prelude::*, px, relative, rems, size,
-    transparent_black,
-};
-use gpui_omarchy::{
-    ActiveTheme, Button, ButtonVariant, IconName, MenuItem, Theme, alert_dialog, button, dialog,
-    dialog_button, dialog_description, dialog_popup, dialog_title, icon, input, menu, virtual_list,
-    with_tooltip,
+use rune::{
+    Align, AppHandle, CloseResponse, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec,
+    Side, SystemMaterial, TextEdit, Tx, WindowHandle, col, el, icon, row, text, text_input,
 };
 use std::{
+    borrow::Cow,
     io,
-    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
-const SAVE_DELAY: Duration = Duration::from_millis(400);
-const COPIED_NOTICE: Duration = Duration::from_secs(2);
-const CHANGE_NOTICE: Duration = Duration::from_secs(8);
+const SAVE_DELAY_SECS: f64 = 0.4;
+const COPIED_NOTICE_SECS: f64 = 2.0;
+const CHANGE_NOTICE_SECS: f64 = 8.0;
 const FOLDER_SETTLE: Duration = Duration::from_millis(100);
-pub(crate) const KEY_CONTEXT: &str = "Brouyon";
 
-gpui_kit::actions!(
-    brouyon,
-    [
-        NewNote,
-        FindNote,
-        PreviousNote,
-        NextNote,
-        ToggleTask,
-        CopyNote,
-        MoveToTrash,
-        ToggleTrash,
-        GoBack,
-        OpenSettings,
-        IncreaseTextSize,
-        DecreaseTextSize,
-        ResetTextSize,
-        ToggleShortcuts,
-        CloseWindow,
-        Quit
-    ]
-);
-
-pub fn init(cx: &mut App) {
-    use gpui_kit::KeyBinding;
-    desktop::init(cx);
-    cx.on_action(|_: &Quit, cx| cx.defer(ask_to_quit));
-    // Scoped to the app's context: a binding with no context would outrank the
-    // editor's and the dialog's, so Escape would skip past an open question.
-    let context = Some(KEY_CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new(primary!("n"), NewNote, context),
-        KeyBinding::new(primary!("f"), FindNote, context),
-        KeyBinding::new("alt-up", PreviousNote, context),
-        KeyBinding::new("alt-down", NextNote, context),
-        KeyBinding::new(primary!("shift-c"), CopyNote, context),
-        KeyBinding::new(primary!("shift-backspace"), MoveToTrash, context),
-        KeyBinding::new(primary!("shift-t"), ToggleTrash, context),
-        KeyBinding::new("escape", GoBack, context),
-        KeyBinding::new(primary!(","), OpenSettings, context),
-        KeyBinding::new(primary!("="), IncreaseTextSize, context),
-        KeyBinding::new(primary!("+"), IncreaseTextSize, context),
-        KeyBinding::new(primary!("-"), DecreaseTextSize, context),
-        KeyBinding::new(primary!("0"), ResetTextSize, context),
-        // Typing `?` has to reach the note. F1 is here too because `/` takes Shift on
-        // some layouts, such as AZERTY.
-        KeyBinding::new("f1", ToggleShortcuts, context),
-        KeyBinding::new(primary!("/"), ToggleShortcuts, context),
-        KeyBinding::new(primary!("q"), Quit, context),
-        // On Linux gpui-base only binds Ctrl+Y, and on macOS it already binds this
-        // one. `Input` is its editor's key context.
-        KeyBinding::new(primary!("shift-z"), Redo, Some("Input")),
-        // In that context to come before the editor's own use of the key, a newline.
-        KeyBinding::new(primary!("enter"), ToggleTask, Some("Input")),
-    ]);
-    settings::bind_keys(cx);
-
-    // Omarchy's shell uses one face throughout, while gpui-omarchy's widgets use
-    // the theme's UI font. Every new theme, including one the desktop switches
-    // to, gets the system monospace in its place.
-    use_mono_font(cx);
-    cx.observe_global::<Theme>(use_mono_font).detach();
-    cx.observe_global::<Desktop>(use_mono_font).detach();
-}
-
-fn ask_to_quit(cx: &mut App) {
-    let holder = |window: gpui_kit::AnyWindowHandle| window.downcast::<Brouyon>();
-    match cx.windows().into_iter().find_map(holder) {
-        Some(window) => {
-            window.update(cx, |this, _, cx| this.quit(cx)).ok();
-        }
-        None => kept::quit_without_windows(cx),
-    }
-}
-
-fn use_mono_font(cx: &mut App) {
-    let theme = cx.omarchy();
-    let wanted = cx
-        .global::<Desktop>()
-        .font
-        .clone()
-        .unwrap_or_else(|| theme.mono_font.clone());
-    if theme.font != wanted || theme.mono_font != wanted {
-        let theme = cx.global_mut::<Theme>();
-        theme.font = wanted.clone();
-        theme.mono_font = wanted;
-        cx.refresh_windows();
-    }
-}
-
-pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
-    match mode {
-        ThemeMode::Omarchy => follow_desktop_theme(cx),
-        ThemeMode::Light => Theme::flexoki_light().apply(cx),
-        ThemeMode::Dark => Theme::tokyo_night().apply(cx),
-    }
-    // On a Mac the system's accent goes over every palette. Each palette also brings
-    // back the corners gpui-omarchy follows, which are square without Hyprland, so a
-    // Mac's go on last.
-    if MAC {
-        macos::use_system_accent(cx);
-        macos::round_corners(cx);
-    }
-    // Not left to the observer: at startup it isn't active yet, and it never hears of
-    // this theme, because GPUI drops a notification when one is already queued.
-    use_mono_font(cx);
-}
-
-#[cfg(not(test))]
-fn follow_desktop_theme(cx: &mut App) {
-    use gpui_kit::WindowAppearance;
-    if !MAC {
-        return Theme::follow_system(cx);
-    }
-    match cx.window_appearance() {
-        WindowAppearance::Light | WindowAppearance::VibrantLight => {
-            Theme::flexoki_light().apply(cx);
-        }
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => Theme::tokyo_night().apply(cx),
-    }
-}
-
-/// The same palette, without watching the real home folder. Any file changing there
-/// would wake the test scheduler from another thread, which aborts the whole run.
-#[cfg(test)]
-fn follow_desktop_theme(cx: &mut App) {
-    Theme::system_or_default().apply(cx);
-}
-
-const ROW_INSET: f32 = if MAC { 0.375 } else { 0. };
+const ROW_INSET: f32 = if MAC { 0.375 } else { 0.0 };
 const ROW_PADDING: f32 = if MAC { 0.625 } else { 0.75 };
-const ROW_GAP: f32 = if MAC { 0.25 } else { 0. };
-const LIST_END: f32 = if MAC { 0.375 } else { 0. };
+const ROW_GAP: f32 = if MAC { 0.25 } else { 0.0 };
+const LIST_END: f32 = if MAC { 0.375 } else { 0.0 };
+const NOTE_RIGHT: f32 = 1.0;
 
 struct RowColors {
-    fill: Option<gpui_kit::Hsla>,
-    title: gpui_kit::Hsla,
-    detail: gpui_kit::Hsla,
+    fill: Option<Color>,
+    title: Color,
+    detail: Color,
 }
 
 fn row_colors(t: &Theme, selected: bool, active: bool) -> RowColors {
@@ -194,7 +62,7 @@ fn row_colors(t: &Theme, selected: bool, active: bool) -> RowColors {
         (true, true, true) => RowColors {
             fill: Some(t.accent),
             title: t.on_accent,
-            detail: t.on_accent.opacity(0.8),
+            detail: t.on_accent.alpha(0.8),
         },
         (true, true, false) => RowColors {
             fill: Some(t.selected_fill()),
@@ -204,36 +72,14 @@ fn row_colors(t: &Theme, selected: bool, active: bool) -> RowColors {
     }
 }
 
-const NOTE_RIGHT: f32 = 1.;
-
-fn note_paddings(window: &Window) -> gpui_kit::Edges<Pixels> {
-    gpui_kit::Edges {
-        right: rems(NOTE_RIGHT).to_pixels(window.rem_size()),
-        ..Default::default()
-    }
-}
-
 fn row_spacing(row: usize, count: usize) -> (f32, f32) {
-    let half = ROW_GAP / 2.;
+    let half = ROW_GAP / 2.0;
     let end = |at_end: bool| if at_end { half + LIST_END } else { half };
     (end(row == 0), end(row + 1 == count))
 }
 
-const BAR_BUTTON_HEIGHT: f32 = 1.875;
-
-fn bar_inset(window: &Window) -> Pixels {
-    let rem = window.rem_size();
-    (rems(BAR_HEIGHT).to_pixels(rem) - px(1.) - rems(BAR_BUTTON_HEIGHT).to_pixels(rem)) / 2.
-}
-
-fn bar_button(button: Button, window: &Window) -> Button {
-    button.h(rems(BAR_BUTTON_HEIGHT)).when(MAC, |button| {
-        button.rounded((px(macos::WINDOW_CORNER) - bar_inset(window)).max(px(0.)))
-    })
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Selection {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Selection {
     Blank,
     Note(NoteId),
     Trashed(NoteId),
@@ -260,260 +106,345 @@ enum Flushed {
 
 #[derive(Clone)]
 enum Confirm {
-    DeleteForever { id: NoteId, shown: SharedString },
+    DeleteForever { id: NoteId, shown: String },
     EmptyTrash,
 }
 
 pub struct Brouyon {
     store: Store,
     config: Config,
+    desktop: Desktop,
+    desktop_shared: Arc<Mutex<Desktop>>,
     notes: Vec<Note>,
     trash: Vec<Note>,
     selection: Selection,
     before_trash: Option<NoteId>,
-    editor: Entity<EditorState>,
-    _editor_events: [Subscription; 2],
-    seen: SharedString,
-    filter: Entity<InputState>,
+    editor: TextEdit,
+    seen: String,
+    parsed: markdown::Parsed,
+    filter: TextEdit,
     filter_open: bool,
     listed_for: Vec<String>,
     save_state: SaveState,
     loaded: Option<Loaded>,
-    problem: Option<SharedString>,
-    notice: Option<SharedString>,
-    notice_task: Option<Task<()>>,
-    notes_watch: Option<Task<()>>,
-    pub settings_problem: Option<SharedString>,
-    settings_window: Option<WindowHandle<SettingsWindow>>,
-    save_task: Option<Task<()>>,
-    idle_task: Option<Task<()>>,
+    problem: Option<String>,
+    notice: Option<String>,
+    pub settings_problem: Option<String>,
     words: usize,
     copied: Option<CopyFormat>,
-    copied_task: Option<Task<()>>,
     copy_menu_open: bool,
     confirm: Option<Confirm>,
+    confirm_cancel_focused: bool,
     shortcuts_open: bool,
-    dialog_focus: gpui_kit::FocusHandle,
-    list_scroll: VirtualListScrollHandle,
-    title_bar: TitleBar,
-    _subscriptions: Vec<Subscription>,
+    list_rev: u64,
+    window_focused: bool,
+    applied_font: String,
+    initial_focus_pending: bool,
+    save_due: Option<f64>,
+    idle_due: Option<f64>,
+    copied_due: Option<f64>,
+    notice_due: Option<f64>,
+    notes_dirty: Arc<AtomicBool>,
+    notes_watch: Option<WatchStop>,
+    watchers_started: bool,
+    bridge: Arc<Mutex<SettingsBridge>>,
 }
 
 impl Brouyon {
-    pub fn new(store: Store, config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = build_editor("", false, window, cx);
-        let editor_events = Self::follow_editor(&editor, window, cx);
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
-        let subscriptions = vec![
-            cx.subscribe_in(&filter, window, Self::on_filter_event),
-            cx.observe_window_activation(window, Self::on_activation),
-            cx.on_app_quit(|this, cx| {
-                this.flush(cx);
-                async {}
-            }),
-            // Keys with a binding, like the arrows, never reach key listeners.
-            cx.observe_keystrokes(|this, _, window, cx| this.restart_idle_timer(window, cx)),
-        ];
-        let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            view.update(cx, |this, cx| this.on_close(cx).is_some())
-                .unwrap_or(true)
-        });
-
+    pub fn new(
+        store: Store,
+        config: Config,
+        desktop: Desktop,
+        startup_problem: Option<String>,
+    ) -> Self {
+        let applied_font = desktop
+            .font
+            .clone()
+            .unwrap_or_else(theme::default_mono_font);
+        let desktop_shared = Arc::new(Mutex::new(desktop.clone()));
+        let bridge = Arc::new(Mutex::new(SettingsBridge::new(
+            config.clone(),
+            desktop.clone(),
+            startup_problem.clone(),
+        )));
         let mut this = Self {
             store,
             config,
+            desktop,
+            desktop_shared,
             notes: Vec::new(),
             trash: Vec::new(),
             selection: Selection::Blank,
             before_trash: None,
-            editor,
-            _editor_events: editor_events,
-            seen: SharedString::default(),
-            filter,
+            editor: TextEdit::new(""),
+            seen: String::new(),
+            parsed: markdown::Parsed::default(),
+            filter: TextEdit::new(""),
             filter_open: false,
             listed_for: Vec::new(),
             save_state: SaveState::default(),
             loaded: None,
             problem: None,
             notice: None,
-            notice_task: None,
-            notes_watch: None,
-            settings_problem: None,
-            settings_window: None,
-            save_task: None,
-            idle_task: None,
+            settings_problem: startup_problem,
             words: 0,
             copied: None,
-            copied_task: None,
             copy_menu_open: false,
             confirm: None,
+            confirm_cancel_focused: false,
             shortcuts_open: false,
-            dialog_focus: cx.focus_handle(),
-            list_scroll: VirtualListScrollHandle::new(),
-            title_bar: TitleBar::default(),
-            _subscriptions: subscriptions,
+            list_rev: 0,
+            window_focused: true,
+            applied_font,
+            initial_focus_pending: true,
+            save_due: None,
+            idle_due: None,
+            copied_due: None,
+            notice_due: None,
+            notes_dirty: Arc::new(AtomicBool::new(false)),
+            notes_watch: None,
+            watchers_started: false,
+            bridge,
         };
         this.reload_lists();
-        this.focus_content(window, cx);
         this
     }
 
+    pub fn attach_handles(&mut self, app_handle: AppHandle<Self>, window_handle: WindowHandle) {
+        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        guard.main_app = Some(app_handle);
+        guard.main_window = Some(window_handle);
+    }
+
+    pub fn start_watchers(&mut self) {
+        let main_app = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .main_app
+            .clone();
+        let bridge = Arc::clone(&self.bridge);
+        desktop::spawn_watcher(Arc::clone(&self.desktop_shared), move || {
+            if let Some(app) = &main_app {
+                app.wake();
+            }
+            bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wake_settings();
+        });
+        self.watchers_started = true;
+        self.watch_notes();
+    }
+
+    pub fn watch_notes(&mut self) {
+        self.notes_watch = None;
+        let dirty = Arc::clone(&self.notes_dirty);
+        let main_app = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .main_app
+            .clone();
+        let folders = self.store.folders();
+        match FolderWatcher::new(folders, false) {
+            Ok(mut watcher) => {
+                let stop = watcher.stop_handle();
+                if std::thread::Builder::new()
+                    .name("notes-watcher".into())
+                    .spawn(move || {
+                        while watcher.recv_settled(FOLDER_SETTLE) {
+                            dirty.store(true, Ordering::Release);
+                            if let Some(app) = &main_app {
+                                app.wake();
+                            }
+                        }
+                    })
+                    .is_ok()
+                {
+                    self.notes_watch = Some(stop);
+                }
+            }
+            Err(error) => {
+                eprintln!("brouyon: can't watch the notes: {error}");
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |state, cx| state.focus(window, cx));
+    pub fn sync_bridge(&self) {
+        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot = SettingsSnapshot {
+            config: self.config.clone(),
+            desktop: self.desktop.clone(),
+            settings_problem: self.settings_problem.clone(),
+        };
+        guard.rev = guard.rev.wrapping_add(1);
+        guard.wake_settings();
     }
 
-    fn replace_editor(
-        &mut self,
-        text: &str,
-        readonly: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.editor = build_editor(text, readonly, window, cx);
-        self.seen = self.editor.read(cx).value();
-        self.words = markdown::word_count(text);
-        self._editor_events = Self::follow_editor(&self.editor, window, cx);
-        self.focus_content(window, cx);
+    fn focus_content(&self, tx: &mut Tx) {
+        tx.focus("note-editor", false);
     }
 
-    fn follow_editor(
-        editor: &Entity<EditorState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> [Subscription; 2] {
-        [
-            cx.observe_in(editor, window, Self::on_editor_notify),
-            cx.subscribe_in(editor, window, Self::on_editor_event),
-        ]
+    fn sync_seen(&mut self) {
+        self.seen = self.editor.text.clone();
+        let (parsed, words) = markdown::analyze(&self.seen);
+        self.parsed = parsed;
+        self.words = words;
     }
 
-    /// Looks for a change to the text, whatever happened in the editor. Its
-    /// `InputEvent::Change` is no substitute: it isn't emitted for what an input method
-    /// composes, which stays in the text when the composition is just ended.
-    fn on_editor_notify(
-        &mut self,
-        editor: Entity<EditorState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let editor = editor.read(cx);
-        if *editor.text() == *self.seen {
-            return;
+    fn replace_editor(&mut self, text: &str, tx: &mut Tx) {
+        self.editor = TextEdit::new(text);
+        self.sync_seen();
+        self.focus_content(tx);
+    }
+
+    fn check_editor_changed(&mut self, tx: &mut Tx) -> bool {
+        if self.editor.text == self.seen {
+            return false;
         }
-        self.seen = editor.value();
+        self.sync_seen();
         self.save_state.changed();
-        let words = markdown::word_count(&self.seen);
-        if words != self.words {
-            self.words = words;
-            cx.notify();
+        self.restart_idle_timer(tx);
+        let due = tx.clock() + SAVE_DELAY_SECS;
+        self.save_due = Some(due);
+        tx.wake_at(due);
+        true
+    }
+
+    fn restart_idle_timer(&mut self, tx: &mut Tx) {
+        let Some(delay) = self.config.idle else {
+            self.idle_due = None;
+            return;
+        };
+        let due = tx.clock() + delay.get().as_secs_f64();
+        self.idle_due = Some(due);
+        tx.wake_at(due);
+    }
+
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+
+        if self.initial_focus_pending {
+            self.initial_focus_pending = false;
+            self.focus_content(tx);
+            self.restart_idle_timer(tx);
+            changed = true;
         }
-        self.restart_idle_timer(window, cx);
-        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            this.update_in(cx, |this, window, cx| {
-                if this.flush(cx).is_some() {
-                    this.refresh_open_note(window, cx);
+
+        {
+            let latest = self
+                .desktop_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if latest != self.desktop {
+                self.desktop = latest;
+                let desired_font = self
+                    .desktop
+                    .font
+                    .clone()
+                    .unwrap_or_else(theme::default_mono_font);
+                if !MAC && desired_font != self.applied_font {
+                    self.applied_font = desired_font.clone();
+                    tx.set_font_families(desired_font.clone(), desired_font);
                 }
-            })
-            .ok();
-        }));
+                self.sync_bridge();
+                changed = true;
+            }
+        }
+
+        if self.check_editor_changed(tx) {
+            changed = true;
+        }
+
+        if self.notes_dirty.swap(false, Ordering::AcqRel) {
+            self.sync_with_disk(tx);
+            changed = true;
+        }
+
+        if let Some(due) = self.save_due
+            && now >= due
+        {
+            self.save_due = None;
+            if self.flush(tx).is_some() {
+                self.refresh_open_note(tx);
+            }
+            changed = true;
+        }
+
+        if let Some(due) = self.copied_due
+            && now >= due
+        {
+            self.copied_due = None;
+            self.copied = None;
+            changed = true;
+        }
+
+        if let Some(due) = self.notice_due
+            && now >= due
+        {
+            self.notice_due = None;
+            self.notice = None;
+            changed = true;
+        }
+
+        if let Some(due) = self.idle_due
+            && now >= due
+        {
+            self.idle_due = None;
+            self.on_idle(tx);
+            changed = true;
+        }
+
+        if let Some(next) = [
+            self.save_due,
+            self.copied_due,
+            self.notice_due,
+            self.idle_due,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
+        {
+            tx.wake_at(next);
+        }
+
+        changed
     }
 
-    fn on_editor_event(
-        &mut self,
-        _: &Entity<EditorState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The editor has made its new line by now.
-        if let InputEvent::PressEnter { shift: false, .. } = event {
-            self.edit_list(lists::after_enter, window, cx);
+    pub fn on_focus(&mut self, focused: bool, tx: &mut Tx) {
+        self.window_focused = focused;
+        if focused {
+            self.sync_with_disk(tx);
+        } else {
+            self.flush(tx);
         }
     }
 
-    fn on_filter_event(
-        &mut self,
-        _: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            InputEvent::PressEnter { .. } if self.terms(cx).is_empty() => {
-                self.close_filter();
-                self.focus_content(window, cx);
-                cx.notify();
-            }
-            InputEvent::PressEnter { .. } => {
-                if let Some(first) = self.rows(cx).into_iter().next() {
-                    self.select(first, window, cx);
-                }
-            }
-            _ => {}
+    fn flush(&mut self, tx: &mut Tx) -> Option<Kept> {
+        self.flush_inner(tx, false)
+    }
+
+    fn flush_inner(&mut self, tx: &mut Tx, on_leave: bool) -> Option<Kept> {
+        self.save_due = None;
+        if self.editor.text != self.seen {
+            self.sync_seen();
+            self.save_state.changed();
         }
-    }
-
-    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let nothing_kept = self.terms(cx).is_empty();
-        self.filter_open = true;
-        self.filter.update(cx, |state, cx| {
-            if nothing_kept {
-                state.set_value("", window, cx);
-            }
-            state.focus(window, cx);
-            state.select_all(window, cx);
-        });
-        cx.notify();
-    }
-
-    fn close_filter(&mut self) {
-        self.filter_open = false;
-    }
-
-    fn terms(&self, cx: &App) -> Vec<String> {
-        if !self.filter_open {
-            return Vec::new();
-        }
-        store::terms(&self.filter.read(cx).value())
-    }
-
-    fn edit_list(
-        &mut self,
-        edit: fn(&str, usize) -> Option<lists::Edit>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.editor.update(cx, |state, cx| {
-            let selection = state.selected_range();
-            if !state.is_editable() || !selection.is_empty() {
-                return;
-            }
-            let Some(edit) = edit(&state.value(), selection.start) else {
-                return;
-            };
-            let cursor = edit.moved(selection.start);
-            state.set_selected_range(edit.range, cx);
-            state.replace(edit.text, window, cx);
-            state.set_selected_range(cursor..cursor, cx);
-        });
-    }
-
-    fn flush(&mut self, cx: &mut Context<Self>) -> Option<Kept> {
-        self.save_task = None;
         if let Some(kept) = self.save_state.kept() {
             return Some(kept);
         }
-        let text = self.editor.read(cx).value();
+        let text = self.editor.text.clone();
         let empty = text.trim().is_empty();
         let loaded = self.loaded.as_ref().map_or("", |loaded| &loaded.text);
         let flushed = match &self.selection {
-            Selection::Note(_) if loaded == &*text => Ok(Flushed::Nothing),
+            Selection::Note(_) if loaded == text => Ok(Flushed::Nothing),
             Selection::Note(id) if empty => {
                 self.store
                     .remove_unchanged(id, loaded)
@@ -534,28 +465,31 @@ impl Brouyon {
             Ok(flushed) => {
                 let kept = self.save_state.saved();
                 self.problem = None;
-                self.record_save(flushed, &text, cx);
-                cx.notify();
+                self.record_save(flushed, &text, tx);
                 Some(kept)
             }
             Err(error) => {
-                self.save_state.refused();
-                self.problem = Some(format!("Couldn't save: {error}").into());
-                cx.notify();
+                if on_leave {
+                    self.save_state.leave_refused();
+                } else {
+                    self.save_state.background_refused();
+                }
+                self.problem = Some(format!("Couldn't save: {error}"));
                 None
             }
         }
     }
 
-    fn record_save(&mut self, flushed: Flushed, text: &str, cx: &mut Context<Self>) {
+    fn record_save(&mut self, flushed: Flushed, text: &str, tx: &mut Tx) {
         let (id, kept_both) = match flushed {
             Flushed::Nothing => return,
             Flushed::Removed | Flushed::KeptTheirs => {
                 if matches!(flushed, Flushed::KeptTheirs) {
                     self.reload_lists();
-                    self.say("Changed elsewhere, so it wasn't removed.", cx);
+                    self.say("Changed elsewhere, so it wasn't removed.", tx);
                 } else if let Selection::Note(id) = &self.selection {
                     self.notes.retain(|note| note.id != *id);
+                    self.list_rev = self.list_rev.wrapping_add(1);
                 }
                 self.selection = Selection::Blank;
                 self.loaded = None;
@@ -577,11 +511,12 @@ impl Brouyon {
             .unwrap_or_else(|_| SystemTime::now());
         if kept_both {
             self.reload_lists();
-            self.say("Changed elsewhere. Your version is a new note.", cx);
+            self.say("Changed elsewhere. Your version is a new note.", tx);
         } else {
             self.notes.retain(|note| note.id != id);
             self.notes
                 .insert(0, Note::new(id.clone(), text.to_owned(), modified));
+            self.list_rev = self.list_rev.wrapping_add(1);
         }
         self.selection = Selection::Note(id);
         self.loaded = Some(Loaded {
@@ -589,23 +524,18 @@ impl Brouyon {
             modified,
         });
         if kept_both || previous_row != Some(0) {
-            self.reveal_selection(cx);
+            self.reveal_selection(tx);
         }
     }
 
-    fn say(&mut self, notice: &'static str, cx: &mut Context<Self>) {
+    fn say(&mut self, notice: &'static str, tx: &mut Tx) {
         self.notice = Some(notice.into());
-        self.notice_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(CHANGE_NOTICE).await;
-            this.update(cx, |this, cx| {
-                this.notice = None;
-                cx.notify();
-            })
-            .ok();
-        }));
+        let due = tx.clock() + CHANGE_NOTICE_SECS;
+        self.notice_due = Some(due);
+        tx.wake_at(due);
     }
 
-    fn reload_lists(&mut self) {
+    fn reload_lists(&mut self) -> bool {
         match self
             .store
             .list()
@@ -614,23 +544,41 @@ impl Brouyon {
             Ok((notes, trash)) => {
                 self.notes = notes;
                 self.trash = trash;
+                self.list_rev = self.list_rev.wrapping_add(1);
+                if self.save_state.kept().is_some() {
+                    self.problem = None;
+                }
+                true
             }
-            Err(error) => self.problem = Some(format!("Couldn't read notes: {error}").into()),
+            Err(error) => {
+                self.problem = Some(format!("Couldn't read notes: {error}"));
+                false
+            }
         }
     }
 
-    fn select(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kept) = self.flush(cx) else {
+    fn select(&mut self, selection: Selection, tx: &mut Tx) {
+        let Some(kept) = self.flush(tx) else {
             return;
         };
         if selection == self.selection && selection != Selection::Blank {
-            self.focus_content(window, cx);
+            self.focus_content(tx);
             return;
         }
-        self.open(selection, kept, window, cx);
+        self.open(selection, kept, tx);
     }
 
-    fn open(&mut self, selection: Selection, _: Kept, window: &mut Window, cx: &mut Context<Self>) {
+    fn open(&mut self, selection: Selection, kept: Kept, tx: &mut Tx) {
+        self.open_preserving_problem(selection, kept, false, tx);
+    }
+
+    fn open_preserving_problem(
+        &mut self,
+        selection: Selection,
+        _: Kept,
+        keep_problem: bool,
+        tx: &mut Tx,
+    ) {
         let text = match &selection {
             Selection::Blank => Ok(String::new()),
             Selection::Note(id) => self.store.read(id),
@@ -639,13 +587,14 @@ impl Brouyon {
         let text = match text {
             Ok(text) => text,
             Err(error) => {
-                self.problem = Some(format!("Couldn't open note: {error}").into());
+                self.problem = Some(format!("Couldn't open note: {error}"));
                 self.reload_lists();
-                cx.notify();
                 return;
             }
         };
-        self.problem = None;
+        if !keep_problem {
+            self.problem = None;
+        }
         let readonly = selection.in_trash();
         if !readonly {
             self.before_trash = None;
@@ -659,54 +608,33 @@ impl Brouyon {
         };
         self.selection = selection;
         self.copied = None;
-        self.copied_task = None;
+        self.copied_due = None;
         self.copy_menu_open = false;
-        self.replace_editor(&text, readonly, window, cx);
-        self.reveal_selection(cx);
-        self.restart_idle_timer(window, cx);
-        cx.notify();
+        self.replace_editor(&text, tx);
+        self.reveal_selection(tx);
+        self.restart_idle_timer(tx);
     }
 
-    fn restart_idle_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(delay) = self.config.idle else {
-            return;
-        };
-        self.idle_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(delay.get()).await;
-            this.update_in(cx, |this, window, cx| this.on_idle(window, cx))
-                .ok();
-        }));
-    }
-
-    fn on_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_idle(&mut self, tx: &mut Tx) {
         if self.dialog_is_open() {
-            self.restart_idle_timer(window, cx);
+            self.restart_idle_timer(tx);
             return;
         }
         let pending = self.save_state.kept().is_none();
         if self.selection == Selection::Blank && !pending {
             if self.filter_open {
                 self.close_filter();
-                self.focus_content(window, cx);
-                cx.notify();
+                self.focus_content(tx);
             }
             return;
         }
-        self.select(Selection::Blank, window, cx);
+        self.select(Selection::Blank, tx);
         if self.save_state.kept().is_none() {
-            self.restart_idle_timer(window, cx);
+            self.restart_idle_timer(tx);
         }
     }
 
-    fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_window_active() {
-            self.sync_with_disk(window, cx);
-        } else {
-            self.flush(cx);
-        }
-    }
-
-    fn loaded_now(&self, id: &str, text: String) -> Loaded {
+    fn loaded_now(&self, id: &NoteId, text: String) -> Loaded {
         let modified = self
             .store
             .modified(id)
@@ -714,34 +642,13 @@ impl Brouyon {
         Loaded { text, modified }
     }
 
-    pub fn watch_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.notes_watch = match FolderWatcher::new(self.store.folders(), false) {
-            Ok(mut watcher) => Some(cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    watcher
-                        .changed(|| cx.background_executor().timer(FOLDER_SETTLE))
-                        .await;
-                    let synced =
-                        this.update_in(cx, |this, window, cx| this.sync_with_disk(window, cx));
-                    if synced.is_err() {
-                        break;
-                    }
-                }
-            })),
-            Err(error) => {
-                eprintln!("brouyon: can't watch the notes: {error}");
-                None
-            }
-        };
-    }
-
-    fn sync_with_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_with_disk(&mut self, tx: &mut Tx) {
+        self.check_editor_changed(tx);
         self.reload_lists();
-        self.refresh_open_note(window, cx);
-        cx.notify();
+        self.refresh_open_note(tx);
     }
 
-    fn refresh_open_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_open_note(&mut self, tx: &mut Tx) {
         let Some(kept) = self.save_state.kept() else {
             return;
         };
@@ -753,74 +660,112 @@ impl Brouyon {
                         .as_ref()
                         .is_none_or(|loaded| loaded.text != text)
                     {
-                        self.show_in_place(&text, kept, window, cx);
+                        self.show_in_place(&text, kept);
                     }
                     self.loaded = Some(self.loaded_now(&id, text));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.selection = Selection::Blank;
                     self.loaded = None;
-                    self.show_in_place("", kept, window, cx);
+                    self.show_in_place("", kept);
                 }
                 Err(_) => {}
             },
             Selection::Trashed(id)
                 if !self.dialog_is_open() && !self.trash.iter().any(|note| note.id == id) =>
             {
-                self.show_next_trashed(kept, window, cx);
+                self.show_next_trashed(kept, tx);
             }
             _ => {}
         }
     }
 
-    fn show_in_place(&mut self, text: &str, _: Kept, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |state, cx| {
-            state.set_value(text.to_owned(), window, cx);
-        });
-        self.seen = self.editor.read(cx).value();
-        self.words = markdown::word_count(text);
+    fn show_in_place(&mut self, text: &str, _: Kept) {
+        self.editor.replace_text(text);
+        self.sync_seen();
         self.copied = None;
-        self.copied_task = None;
+        self.copied_due = None;
         self.copy_menu_open = false;
     }
 
-    fn may_leave(&mut self, cx: &mut Context<Self>) -> Option<MayLeave> {
+    fn may_leave(&mut self, tx: &mut Tx) -> Option<MayLeave> {
+        self.check_editor_changed(tx);
         let warned = self.save_state.warned();
-        let kept = self.flush(cx);
+        let kept = self.flush_inner(tx, true);
         kept.map(Kept::may_leave)
             .or_else(|| warned.map(Warned::may_leave_anyway))
     }
 
-    fn quit(&mut self, cx: &mut Context<Self>) {
-        if let Some(leave) = self.may_leave(cx) {
-            leave.quit(cx);
+    fn close_settings_if_open(&self) {
+        let settings = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings_window
+            .clone();
+        if let Some(handle) = settings {
+            kept::close_textless_handle(&handle);
         }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(leave) = self.on_close(cx) {
-            leave.close(window);
+    pub fn quit(&mut self, tx: &mut Tx) {
+        if let Some(leave) = self.may_leave(tx) {
+            self.close_settings_if_open();
+            leave.quit(tx);
         }
     }
 
-    fn on_close(&mut self, cx: &mut Context<Self>) -> Option<MayLeave> {
-        let leave = self.may_leave(cx);
-        if leave.is_some()
-            && let Some(settings) = self.settings_window
-        {
-            settings
-                .update(cx, |_, window, _| kept::close_textless(window))
-                .ok();
+    pub fn close_window(&mut self, tx: &mut Tx) {
+        if let Some(leave) = self.may_leave(tx) {
+            self.close_settings_if_open();
+            leave.close(tx);
         }
-        leave
     }
 
-    fn rows(&self, cx: &App) -> Vec<Selection> {
-        let terms = self.terms(cx);
+    pub fn on_close_request(&mut self, tx: &mut Tx) -> CloseResponse {
+        match self.may_leave(tx) {
+            Some(leave) => {
+                self.close_settings_if_open();
+                leave.allow_close()
+            }
+            None => CloseResponse::Defer,
+        }
+    }
+
+    pub fn on_close(&mut self) {
+        self.close_settings_if_open();
+    }
+
+    fn open_filter(&mut self, tx: &mut Tx) {
+        let nothing_kept = self.terms().is_empty();
+        self.filter_open = true;
+        if nothing_kept {
+            self.filter.clear();
+        } else {
+            let len = self.filter.text.len();
+            self.filter.set_selection(0, len);
+        }
+        tx.focus("note-filter", false);
+    }
+
+    fn close_filter(&mut self) {
+        self.filter_open = false;
+    }
+
+    fn terms(&self) -> Vec<String> {
+        if !self.filter_open {
+            return Vec::new();
+        }
+        store::terms(&self.filter.text)
+    }
+
+    fn rows(&self) -> Vec<Selection> {
+        let terms = self.terms();
         let found = |note: &&Note| note.matches(&terms);
         if self.selection.in_trash() {
-            let trash = self.trash.iter().filter(found);
-            trash
+            self.trash
+                .iter()
+                .filter(found)
                 .map(|note| Selection::Trashed(note.id.clone()))
                 .collect()
         } else {
@@ -834,28 +779,29 @@ impl Brouyon {
         }
     }
 
-    fn selected_row(&self, cx: &App) -> Option<usize> {
-        self.rows(cx).iter().position(|row| *row == self.selection)
+    fn selected_row(&self) -> Option<usize> {
+        self.rows().iter().position(|row| *row == self.selection)
     }
 
-    fn reveal_selection(&self, cx: &App) {
-        if let Some(row) = self.selected_row(cx) {
-            self.list_scroll
-                .scroll_to_item(row, ScrollStrategy::Nearest);
+    fn reveal_selection(&self, tx: &mut Tx) {
+        if let Some(row) = self.selected_row() {
+            let rem = self.config.rem_px(self.desktop.text_scale);
+            let step = (3.25 + ROW_GAP) * rem;
+            tx.scroll_to_y("note-list-scroll", row as f32 * step);
         }
     }
 
-    fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flush(cx).is_none() {
+    fn step(&mut self, down: bool, tx: &mut Tx) {
+        if self.flush(tx).is_none() {
             return;
         }
-        let rows = self.rows(cx);
-        let target = match (self.selected_row(cx), down) {
+        let rows = self.rows();
+        let target = match (self.selected_row(), down) {
             (Some(row), true) => row + 1,
             (None, true) => 0,
             (Some(0), false) => {
                 if !self.selection.in_trash() {
-                    self.select(Selection::Blank, window, cx);
+                    self.select(Selection::Blank, tx);
                 }
                 return;
             }
@@ -863,13 +809,13 @@ impl Brouyon {
             (None, false) => return,
         };
         if let Some(selection) = rows.get(target) {
-            self.select(selection.clone(), window, cx);
+            self.select(selection.clone(), tx);
         }
     }
 
-    fn move_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn move_to_trash(&mut self, tx: &mut Tx) {
         let before = self.selection.clone();
-        let Some(kept) = self.flush(cx) else {
+        let Some(kept) = self.flush(tx) else {
             return;
         };
         let Selection::Note(id) = self.selection.clone() else {
@@ -880,798 +826,1220 @@ impl Brouyon {
         }
         match self.store.trash(&id) {
             Ok(_) => {
-                self.reload_lists();
-                self.open(Selection::Blank, kept, window, cx);
+                let reloaded = self.reload_lists();
+                self.open_preserving_problem(Selection::Blank, kept, !reloaded, tx);
             }
             Err(error) => {
-                self.problem = Some(format!("Couldn't move to Trash: {error}").into());
-                cx.notify();
+                self.problem = Some(format!("Couldn't move to Trash: {error}"));
             }
         }
     }
 
-    fn show_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_notes(&mut self, tx: &mut Tx) {
         if !self.selection.in_trash() {
-            self.focus_content(window, cx);
+            self.focus_content(tx);
             return;
         }
         let before = self
             .before_trash
             .take()
             .filter(|id| self.notes.iter().any(|note| note.id == *id));
-        self.select(before.map_or(Selection::Blank, Selection::Note), window, cx);
+        self.select(before.map_or(Selection::Blank, Selection::Note), tx);
+        if self.selection.in_trash() {
+            self.select(Selection::Blank, tx);
+        }
     }
 
-    fn show_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_trash(&mut self, tx: &mut Tx) {
         if self.selection.in_trash() {
             return;
         }
-        let Some(kept) = self.flush(cx) else {
+        let Some(kept) = self.flush(tx) else {
             return;
         };
-        self.reload_lists();
+        let reloaded = self.reload_lists();
         let Some(first) = self.trash.first().map(|note| note.id.clone()) else {
-            cx.notify();
             return;
         };
         self.before_trash = match &self.selection {
             Selection::Note(id) => Some(id.clone()),
             _ => None,
         };
-        self.open(Selection::Trashed(first), kept, window, cx);
+        self.open_preserving_problem(Selection::Trashed(first), kept, !reloaded, tx);
     }
 
-    fn toggle_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trash(&mut self, tx: &mut Tx) {
         if self.selection.in_trash() {
-            self.show_notes(window, cx);
+            self.show_notes(tx);
         } else {
-            self.show_trash(window, cx);
+            self.show_trash(tx);
         }
     }
 
-    fn show_next_trashed(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rows(cx).is_empty() {
+    fn show_next_trashed(&mut self, kept: Kept, tx: &mut Tx) {
+        if self.rows().is_empty() {
             self.close_filter();
         }
-        match self.rows(cx).into_iter().next() {
-            Some(next) => self.open(next, kept, window, cx),
-            None => self.show_notes(window, cx),
+        match self.rows().into_iter().next() {
+            Some(next) => self.open(next, kept, tx),
+            None => self.show_notes(tx),
         }
     }
 
-    fn restore(&mut self, id: NoteId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kept) = self.flush(cx) else {
+    fn restore(&mut self, id: NoteId, tx: &mut Tx) {
+        let Some(kept) = self.flush(tx) else {
             return;
         };
         match self.store.restore(&id) {
             Ok(restored) => {
-                self.reload_lists();
-                self.open(Selection::Note(restored), kept, window, cx);
+                let reloaded = self.reload_lists();
+                self.open_preserving_problem(Selection::Note(restored), kept, !reloaded, tx);
             }
             Err(error) => {
-                self.problem = Some(format!("Couldn't restore: {error}").into());
-                cx.notify();
+                self.problem = Some(format!("Couldn't restore: {error}"));
             }
         }
     }
 
-    fn copy_note(&mut self, format: CopyFormat, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).value();
+    fn copy_note(&mut self, format: CopyFormat, tx: &mut Tx) {
+        let text = self.editor.text.clone();
         if text.trim().is_empty() {
             return;
         }
-        let text = match format {
-            CopyFormat::Markdown => text.to_string(),
+        let payload = match format {
+            CopyFormat::Markdown => text,
             CopyFormat::Text => markdown::plain_text(&text),
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.set_copy_as(format, cx);
+        tx.copy(payload);
+        self.set_copy_as(format);
         self.copied = Some(format);
-        self.copied_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(COPIED_NOTICE).await;
-            this.update(cx, |this, cx| {
-                this.copied = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
-    }
-
-    fn ask(&mut self, confirm: Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm = Some(confirm);
         self.copy_menu_open = false;
-        self.dialog_focus.focus(window, cx);
-        cx.notify();
+        let due = tx.clock() + COPIED_NOTICE_SECS;
+        self.copied_due = Some(due);
+        tx.wake_at(due);
     }
 
-    fn ask_to_delete_forever(&mut self, id: NoteId, window: &mut Window, cx: &mut Context<Self>) {
-        self.ask(
-            Confirm::DeleteForever {
-                id,
-                shown: self.seen.clone(),
-            },
-            window,
-            cx,
-        );
+    fn ask(&mut self, confirm: Confirm) {
+        self.confirm = Some(confirm);
+        self.confirm_cancel_focused = false;
+        self.copy_menu_open = false;
+    }
+
+    fn ask_to_delete_forever(&mut self, id: NoteId) {
+        self.ask(Confirm::DeleteForever {
+            id,
+            shown: self.seen.clone(),
+        });
     }
 
     fn dialog_is_open(&self) -> bool {
         self.confirm.is_some() || self.shortcuts_open
     }
 
-    fn toggle_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_shortcuts(&mut self, tx: &mut Tx) {
         self.shortcuts_open = !self.shortcuts_open;
         if self.shortcuts_open {
             self.copy_menu_open = false;
-            self.dialog_focus.focus(window, cx);
         } else {
-            self.focus_content(window, cx);
+            self.focus_content(tx);
         }
-        cx.notify();
     }
 
-    fn answer(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn answer(&mut self, confirmed: bool, tx: &mut Tx) {
         let Some(confirm) = self.confirm.take() else {
             return;
         };
-        if confirmed && let Some(kept) = self.flush(cx) {
+        self.confirm_cancel_focused = false;
+        if confirmed && let Some(kept) = self.flush(tx) {
             let result = match &confirm {
                 Confirm::DeleteForever { id, shown } => self.store.purge(id, shown),
                 Confirm::EmptyTrash => self.store.empty_trash().map(|()| Removed::Gone),
             };
-            self.reload_lists();
+            let reloaded = self.reload_lists();
             match result {
-                Ok(Removed::Gone) => self.show_next_trashed(kept, window, cx),
+                Ok(Removed::Gone) => self.show_next_trashed(kept, tx),
                 Ok(Removed::Changed) => {
-                    self.open(self.selection.clone(), kept, window, cx);
-                    self.say("Changed elsewhere, so it wasn't deleted.", cx);
+                    self.open_preserving_problem(self.selection.clone(), kept, !reloaded, tx);
+                    self.say("Changed elsewhere, so it wasn't deleted.", tx);
                 }
                 Err(error) => {
-                    self.problem = Some(format!("Couldn't delete: {error}").into());
-                    self.focus_content(window, cx);
+                    self.problem = Some(format!("Couldn't delete: {error}"));
+                    self.focus_content(tx);
                 }
             }
         } else {
-            self.focus_content(window, cx);
+            self.focus_content(tx);
         }
-        cx.notify();
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(settings) = self.settings_window
-            && settings
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
+    pub fn open_settings(&mut self, _tx: &mut Tx) {
+        let existing = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings_window
+            .clone();
+        if let Some(handle) = existing
+            && !handle.is_closed()
         {
+            handle.focus();
             return;
         }
-        let Some(app_window) = window.window_handle().downcast::<Self>() else {
-            return;
-        };
-        let app = cx.entity();
-        // Deferred until this view is free, because Settings reads it as it opens.
-        cx.defer(move |cx| {
-            let opened = SettingsWindow::open(app.clone(), app_window, cx);
-            app.update(cx, |this, cx| {
-                match opened {
-                    Ok(settings) => this.settings_window = Some(settings),
-                    Err(error) => {
-                        this.settings_problem =
-                            Some(format!("Couldn't open Settings: {error}").into());
-                    }
-                }
-                cx.notify();
-            });
-        });
+        self.sync_bridge();
+        settings::open_settings_window(Arc::clone(&self.bridge));
     }
 
-    fn report_setting(&mut self, result: io::Result<()>, cx: &mut Context<Self>) {
+    fn report_setting(&mut self, result: io::Result<()>) {
         self.settings_problem = result
             .err()
-            .map(|error| format!("Couldn't save settings: {error}").into());
-        cx.notify();
+            .map(|error| format!("Couldn't save settings: {error}"));
+        self.sync_bridge();
     }
 
-    pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
+    pub fn set_theme(&mut self, theme: ThemeMode, _tx: &mut Tx) {
         if theme != self.config.theme {
             let saved = self.config.set_theme(theme);
-            apply_theme(theme, cx);
-            self.report_setting(saved, cx);
+            self.report_setting(saved);
         }
     }
 
-    fn set_copy_as(&mut self, format: CopyFormat, cx: &mut Context<Self>) {
+    fn set_copy_as(&mut self, format: CopyFormat) {
         if format != self.config.copy_as {
             let saved = self.config.set_copy_as(format);
-            self.report_setting(saved, cx);
+            self.report_setting(saved);
         }
     }
 
-    pub fn set_text_percent(&mut self, percent: TextPercent, cx: &mut Context<Self>) {
-        let saved = self.config.set_text_percent(percent);
-        self.report_setting(saved, cx);
+    pub fn set_text_percent(&mut self, percent: TextPercent, _tx: &mut Tx) {
+        if percent != self.config.text_percent {
+            let saved = self.config.set_text_percent(percent);
+            self.report_setting(saved);
+        }
     }
 
-    pub fn set_idle(
-        &mut self,
-        idle: Option<IdleDelay>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn step_text_percent(&mut self, larger: bool, tx: &mut Tx) {
+        let next = if larger {
+            self.config.text_percent.larger()
+        } else {
+            self.config.text_percent.smaller()
+        };
+        self.set_text_percent(next, tx);
+    }
+
+    pub fn set_idle(&mut self, idle: Option<IdleDelay>, tx: &mut Tx) {
         if idle != self.config.idle {
             let saved = self.config.set_idle(idle);
-            self.idle_task = None;
-            self.restart_idle_timer(window, cx);
-            self.report_setting(saved, cx);
+            self.idle_due = None;
+            self.restart_idle_timer(tx);
+            self.report_setting(saved);
         }
     }
 
-    pub fn set_notes_dir(
-        &mut self,
-        dir: Option<NotesDir>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_notes_dir(&mut self, dir: Option<NotesDir>, tx: &mut Tx) {
         let target = dir
             .clone()
             .unwrap_or_else(|| self.config.default_notes_dir.clone());
         if target == self.config.notes_dir {
             return;
         }
-        let Some(kept) = self.flush(cx) else {
+        let Some(kept) = self.flush(tx) else {
             self.settings_problem =
                 Some("The open note couldn't be saved, so the folder didn't change.".into());
-            cx.notify();
+            self.sync_bridge();
             return;
         };
         let store = match Store::open(&target) {
             Ok(store) => store,
             Err(error) => {
-                self.settings_problem =
-                    Some(format!("Couldn't use {}: {error}", target.display()).into());
-                cx.notify();
+                self.settings_problem = Some(format!("Couldn't use {}: {error}", target.display()));
+                self.sync_bridge();
                 return;
             }
         };
         self.store = store;
-        if self.notes_watch.is_some() {
-            self.watch_notes(window, cx);
+        if self.watchers_started {
+            self.watch_notes();
         }
         self.confirm = None;
+        self.confirm_cancel_focused = false;
         let saved = self.config.set_notes_dir(dir);
-        self.reload_lists();
-        self.open(Selection::Blank, kept, window, cx);
-        self.report_setting(saved, cx);
+        let reloaded = self.reload_lists();
+        self.open_preserving_problem(Selection::Blank, kept, !reloaded, tx);
+        self.report_setting(saved);
     }
 
-    fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = cx.omarchy().clone();
-        let in_trash = self.selection.in_trash();
-        let narrow = is_narrow(window);
-        let rem = window.rem_size();
-        let mut width = rems(if narrow { 11.25 } else { 20. }).to_pixels(rem);
-        let buttons = self.title_bar.buttons_width(window);
-        if narrow && let Some(buttons) = buttons {
-            width += buttons - rems(0.75).to_pixels(rem);
+    fn edit_list(&mut self, edit_fn: fn(&str, usize) -> Option<lists::Edit>, tx: &mut Tx) {
+        if self.selection.in_trash() {
+            return;
         }
-        let tabs = Tabs::new("note-tabs")
-            .flex()
-            .h_full()
-            .ml(-rems(TAB_PADDING))
-            .child(
-                panel_tab("notes-tab", "Notes", self.notes.len(), !in_trash, true, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.show_notes(window, cx))),
-            )
-            .child(
-                panel_tab(
-                    "trash-tab",
-                    "Trash",
-                    self.trash.len(),
-                    in_trash,
-                    in_trash || !self.trash.is_empty(),
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.show_trash(window, cx))),
-            );
-        let new_note = with_tooltip(
-            button("new-note", "", ButtonVariant::Secondary, cx)
-                .accessibility_label("New note")
-                .debug_selector(|| "new-note".into())
-                .child(icon(IconName::Plus))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select(Selection::Blank, window, cx);
-                })),
-            format!("New note ({})", shortcuts::NEW_NOTE),
-        );
-        let find = (!narrow).then(|| {
-            with_tooltip(
-                button("find-note", "", ButtonVariant::Secondary, cx)
-                    .accessibility_label("Find a note")
-                    .debug_selector(|| "find-note".into())
-                    .child(icon(IconName::Search))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_filter(window, cx))),
-                format!("Find a note ({})", shortcuts::FIND_NOTE),
-            )
+        let (a, b) = self.editor.range();
+        if a != b {
+            return;
+        }
+        let Some(edit) = edit_fn(&self.editor.text, a) else {
+            return;
+        };
+        let cursor = edit.moved(a);
+        self.editor.undo_group(|e| {
+            e.set_selection(edit.range.start, edit.range.end);
+            e.insert(&edit.text);
+            e.set_caret(cursor);
         });
-        let under_buttons = buttons.map(|buttons| {
-            self.title_bar
-                .drag_area()
-                .flex_shrink_0()
-                .w(buttons)
-                .h_full()
-        });
-        let between = buttons.map(|_| self.title_bar.drag_area().flex_1().h_full());
-        let header = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .h(rems(BAR_HEIGHT))
-            .pl(rems(0.75))
-            .pr(rems(0.125))
-            .border_b_1()
-            .border_color(t.divider())
-            .when(under_buttons.is_some(), |header| header.pl_0())
-            .children(under_buttons)
-            .child(tabs)
-            .children(between)
-            .child(div().flex().flex_shrink_0().children(find).child(new_note));
+        self.check_editor_changed(tx);
+    }
 
-        let filter = self.filter_open.then(|| {
-            div()
-                .flex_shrink_0()
-                .p(rems(0.375))
-                .border_b_1()
-                .border_color(t.divider())
-                .child(
-                    input("note-filter", &self.filter, window, cx)
-                        .debug_selector(|| "note-filter".into())
-                        .prefix(icon(IconName::Search).size(rems(0.875))),
-                )
-        });
-
-        let row_height = rems(3.25).to_pixels(window.rem_size());
-        let rows = Rc::new(self.rows(cx));
-        let terms = self.terms(cx);
-        let nothing_found = rows.is_empty() && !terms.is_empty();
-        if terms != self.listed_for {
-            if !terms.is_empty() {
-                self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    fn handle_enter_in_editor(&mut self, shift: bool, tx: &mut Tx) {
+        if self.selection.in_trash() {
+            return;
+        }
+        if shift {
+            self.editor.insert("\n");
+            self.check_editor_changed(tx);
+            return;
+        }
+        self.editor.undo_group(|e| {
+            e.insert("\n");
+            let (a, b) = e.range();
+            if a == b
+                && let Some(edit) = lists::after_enter(&e.text, a)
+            {
+                let cursor = edit.moved(a);
+                e.set_selection(edit.range.start, edit.range.end);
+                e.insert(&edit.text);
+                e.set_caret(cursor);
             }
-            self.listed_for = terms;
+        });
+        self.check_editor_changed(tx);
+    }
+
+    pub fn menu_new_note(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.select(Selection::Blank, tx);
         }
-        let count = rows.len();
-        let sizes = Rc::new(
-            (0..count)
-                .map(|row| {
-                    let around = row_spacing(row, count);
-                    let around = rems(around.0 + around.1).to_pixels(window.rem_size());
-                    size(gpui_kit::Pixels::ZERO, row_height + around)
-                })
-                .collect::<Vec<_>>(),
-        );
-        let list = virtual_list(
-            cx.entity(),
-            "note-list",
-            sizes,
-            move |this, range, window, cx| {
-                range
-                    .filter_map(|row| {
-                        Some(this.render_row(row, count, rows.get(row)?, row_height, window, cx))
-                    })
-                    .collect::<Vec<_>>()
-            },
-            cx,
-        )
-        .track_scroll(&self.list_scroll)
-        .size_full()
-        // gpui-omarchy gives lists the theme's solid background, which would hide
-        // the window's own where it's see-through.
-        .bg(transparent_black());
-        let list = if nothing_found {
-            div()
-                .px(rems(0.75))
-                .py(rems(1.))
-                .text_color(t.secondary)
-                .child("Nothing found")
-                .into_any_element()
+    }
+
+    pub fn menu_find_note(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.open_filter(tx);
+        }
+    }
+
+    pub fn menu_step_note(&mut self, down: bool, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.step(down, tx);
+        }
+    }
+
+    pub fn menu_copy_note(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.copy_note(self.config.copy_as, tx);
+        }
+    }
+
+    pub fn menu_move_to_trash(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.move_to_trash(tx);
+        }
+    }
+
+    pub fn menu_toggle_trash(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.toggle_trash(tx);
+        }
+    }
+
+    pub fn menu_increase_text_size(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.set_text_percent(self.config.text_percent.larger(), tx);
+        }
+    }
+
+    pub fn menu_decrease_text_size(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.set_text_percent(self.config.text_percent.smaller(), tx);
+        }
+    }
+
+    pub fn menu_reset_text_size(&mut self, tx: &mut Tx) {
+        if !self.dialog_is_open() {
+            self.set_text_percent(TextPercent::default(), tx);
+        }
+    }
+
+    pub fn menu_toggle_shortcuts(&mut self, tx: &mut Tx) {
+        if self.confirm.is_none() {
+            self.toggle_shortcuts(tx);
+        }
+    }
+
+    pub fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.restart_idle_timer(tx);
+
+        if self.confirm.is_some() {
+            return match &ev.key {
+                Key::Escape => {
+                    self.answer(false, tx);
+                    true
+                }
+                Key::Enter if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift => {
+                    self.answer(!self.confirm_cancel_focused, tx);
+                    true
+                }
+                Key::Tab => false,
+                Key::Command('q') if is_primary(ev.mods) && !ev.mods.shift => {
+                    self.quit(tx);
+                    true
+                }
+                Key::Command('w') if MAC && is_primary(ev.mods) && !ev.mods.shift => {
+                    self.close_window(tx);
+                    true
+                }
+                _ => true,
+            };
+        }
+
+        if self.shortcuts_open {
+            return match &ev.key {
+                Key::Escape | Key::Function(1) => {
+                    self.toggle_shortcuts(tx);
+                    true
+                }
+                Key::Command('/') if is_primary(ev.mods) => {
+                    self.toggle_shortcuts(tx);
+                    true
+                }
+                Key::Tab | Key::Up | Key::Down | Key::PageUp | Key::PageDown => false,
+                Key::Command('q') if is_primary(ev.mods) && !ev.mods.shift => {
+                    self.quit(tx);
+                    true
+                }
+                Key::Command('w') if MAC && is_primary(ev.mods) && !ev.mods.shift => {
+                    self.close_window(tx);
+                    true
+                }
+                _ => true,
+            };
+        }
+
+        match &ev.key {
+            Key::Command('n') if is_primary(ev.mods) && !ev.mods.shift => {
+                self.select(Selection::Blank, tx);
+                true
+            }
+            Key::Command('f') if is_primary(ev.mods) && !ev.mods.shift => {
+                self.open_filter(tx);
+                true
+            }
+            Key::Up if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift => {
+                self.step(false, tx);
+                true
+            }
+            Key::Down if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift => {
+                self.step(true, tx);
+                true
+            }
+            Key::Command('c') if is_primary(ev.mods) && ev.mods.shift => {
+                self.copy_note(self.config.copy_as, tx);
+                true
+            }
+            Key::Backspace if is_primary(ev.mods) && ev.mods.shift => {
+                self.move_to_trash(tx);
+                true
+            }
+            Key::Command('t') if is_primary(ev.mods) && ev.mods.shift => {
+                self.toggle_trash(tx);
+                true
+            }
+            Key::Escape => {
+                if self.copy_menu_open {
+                    self.copy_menu_open = false;
+                    self.focus_content(tx);
+                    true
+                } else if self.filter_open {
+                    self.close_filter();
+                    self.focus_content(tx);
+                    true
+                } else if self.selection.in_trash() {
+                    self.show_notes(tx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Key::Command(',') if is_primary(ev.mods) && !ev.mods.shift => {
+                self.open_settings(tx);
+                true
+            }
+            Key::Command('=' | '+') if is_primary(ev.mods) => {
+                self.set_text_percent(self.config.text_percent.larger(), tx);
+                true
+            }
+            Key::Command('-') if is_primary(ev.mods) => {
+                self.set_text_percent(self.config.text_percent.smaller(), tx);
+                true
+            }
+            Key::Command('0') if is_primary(ev.mods) => {
+                self.set_text_percent(TextPercent::default(), tx);
+                true
+            }
+            Key::Function(1) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+                self.toggle_shortcuts(tx);
+                true
+            }
+            Key::Command('/') if is_primary(ev.mods) => {
+                self.toggle_shortcuts(tx);
+                true
+            }
+            Key::Command('q') if is_primary(ev.mods) && !ev.mods.shift => {
+                self.quit(tx);
+                true
+            }
+            Key::Command('w') if MAC && is_primary(ev.mods) && !ev.mods.shift => {
+                self.close_window(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_editor_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match &ev.key {
+            Key::Enter if is_primary(ev.mods) && !ev.mods.shift => {
+                self.edit_list(lists::toggle_task, tx);
+                true
+            }
+            Key::Enter if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+                self.handle_enter_in_editor(ev.mods.shift, tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_filter_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if matches!(ev.key, Key::Enter) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            if self.terms().is_empty() {
+                self.close_filter();
+                self.focus_content(tx);
+            } else if let Some(first) = self.rows().into_iter().next() {
+                self.select(first, tx);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn is_narrow(&self, viewport_w: f32) -> bool {
+        viewport_w < 45.0 * self.config.rem_px(self.desktop.text_scale)
+    }
+
+    fn render_sidebar(&self, ui: &Ui<'_>, viewport_w: f32, fullscreen: bool) -> El {
+        let t = ui.theme;
+        let in_trash = self.selection.in_trash();
+        let narrow = self.is_narrow(viewport_w);
+        let buttons = title_bar::buttons_width(fullscreen);
+        let mut width = ui.rems(if narrow { 11.25 } else { 20.0 });
+        if narrow && let Some(buttons) = buttons {
+            width += buttons - ui.rems(0.75);
+        }
+
+        let tabs = row()
+            .key("note-tabs")
+            .role("tablist")
+            .h_full()
+            .ml(-ui.rems(TAB_PADDING))
+            .child(
+                ui.panel_tab("notes-tab", "Notes", self.notes.len(), !in_trash, true)
+                    .on_press_tx(|s: &mut Self, tx: &mut Tx| s.show_notes(tx)),
+            )
+            .child({
+                let enabled = in_trash || !self.trash.is_empty();
+                let mut tab =
+                    ui.panel_tab("trash-tab", "Trash", self.trash.len(), in_trash, enabled);
+                if enabled {
+                    tab = tab.on_press_tx(|s: &mut Self, tx: &mut Tx| s.show_trash(tx));
+                }
+                tab
+            });
+
+        let new_note = ui
+            .icon_button(
+                "new-note",
+                &icons::PLUS,
+                "New note",
+                &format!("New note ({})", shortcuts::NEW_NOTE),
+                false,
+            )
+            .on_press_tx(|s: &mut Self, tx: &mut Tx| s.select(Selection::Blank, tx));
+
+        let mut header_actions = row().center_y();
+        if !narrow {
+            header_actions = header_actions.child(
+                ui.icon_button(
+                    "find-note",
+                    &icons::SEARCH,
+                    "Find a note",
+                    &format!("Find a note ({})", shortcuts::FIND_NOTE),
+                    false,
+                )
+                .on_press_tx(|s: &mut Self, tx: &mut Tx| s.open_filter(tx)),
+            );
+        }
+        header_actions = header_actions.child(new_note);
+
+        let mut header = row()
+            .h(ui.rems(BAR_HEIGHT))
+            .w_full()
+            .center_y()
+            .justify_between()
+            .pl(if buttons.is_some() {
+                0.0
+            } else {
+                ui.rems(0.75)
+            })
+            .pr(ui.rems(0.125))
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.divider());
+
+        if let Some(buttons) = buttons {
+            header = header.child(title_bar::drag_area().w(buttons).h_full());
+        }
+        header = header.child(tabs);
+        if buttons.is_some() {
+            header = header.child(title_bar::drag_area().grow(1.0).h_full());
+        }
+        header = header.child(header_actions);
+
+        let mut sidebar_col = col()
+            .w_full()
+            .h_full()
+            .border_sides([0.0, 1.0, 0.0, 0.0], t.divider())
+            .child(header);
+
+        if self.filter_open {
+            let filter_field = row()
+                .w_full()
+                .center_y()
+                .gap(ui.rems(0.375))
+                .px(ui.rems(0.5))
+                .py(ui.rems(0.25))
+                .radius(ui.corners.md)
+                .border(1.0, t.control_border())
+                .fill(t.normal_fill())
+                .child(icon(&icons::SEARCH, ui.rems(0.875)).color(t.secondary))
+                .child(
+                    text_input(&self.filter, ui.font(0.75))
+                        .key("note-filter")
+                        .label("Find a note")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .single_line()
+                        .select_all_on_focus(true)
+                        .color(t.foreground)
+                        .placeholder("Find", t.placeholder())
+                        .caret_color(t.foreground)
+                        .selection_color(t.editor_selection())
+                        .on_edit(|s: &mut Self| &mut s.filter)
+                        .on_input_change(|s: &mut Self, tx: &mut Tx| {
+                            s.restart_idle_timer(tx);
+                            let terms = s.terms();
+                            if terms != s.listed_for {
+                                if !terms.is_empty() {
+                                    tx.scroll_to_y("note-list-scroll", 0.0);
+                                }
+                                s.listed_for = terms;
+                            }
+                        })
+                        .on_input_key(|s: &mut Self, ev, tx| s.on_filter_key(ev, tx)),
+                );
+            sidebar_col = sidebar_col.child(
+                el().w_full()
+                    .padding(ui.rems(0.375))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], t.divider())
+                    .child(filter_field),
+            );
+        }
+
+        let terms = self.terms();
+        let source = if in_trash { &self.trash } else { &self.notes };
+        let has_blank = !in_trash && self.selection == Selection::Blank && terms.is_empty();
+        let filtered: Option<Arc<[usize]>> = if terms.is_empty() {
+            None
         } else {
-            list.into_any_element()
+            Some(
+                source
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note.matches(&terms))
+                    .map(|(i, _)| i)
+                    .collect(),
+            )
+        };
+        let count = match &filtered {
+            Some(indices) => indices.len(),
+            None => usize::from(has_blank) + source.len(),
+        };
+        let nothing_found = count == 0 && !terms.is_empty();
+        let list_body = if nothing_found {
+            el().key("note-list")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .px(ui.rems(0.75))
+                .py(ui.rems(1.0))
+                .child(text("Nothing found").font(ui.font(0.75)).color(t.secondary))
+        } else {
+            let row_height = ui.rems(3.25);
+            let rem = ui.rem;
+            let theme_copy = t.clone();
+            let corners = ui.corners;
+            let active_window = self.window_focused;
+            let now = chrono::Local::now();
+            let filtered_for_key = filtered.clone();
+            let filtered_for_build = filtered;
+            let terms_for_build = terms;
+            let list_version = (
+                self.list_rev,
+                count,
+                self.selection.clone(),
+                terms_for_build.clone(),
+                active_window,
+                rem.to_bits(),
+                theme_copy.accent,
+                theme_copy.foreground,
+            );
+            col()
+                .key("note-list-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("note-list")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_rows_version(list_version)
+                        .virtual_rows(
+                            count,
+                            row_height + ui.rems(ROW_GAP),
+                            move |s: &Self, idx| {
+                                let suffix = match s.row_note(
+                                    in_trash,
+                                    has_blank,
+                                    filtered_for_key.as_deref(),
+                                    idx,
+                                ) {
+                                    Some(Some(note)) => note.id.as_str(),
+                                    Some(None) => "blank",
+                                    None => "missing",
+                                };
+                                Cow::Owned(format!("note-row-{idx}-{suffix}"))
+                            },
+                            move |s: &Self, idx| {
+                                let Some(note) = s.row_note(
+                                    in_trash,
+                                    has_blank,
+                                    filtered_for_build.as_deref(),
+                                    idx,
+                                ) else {
+                                    return el();
+                                };
+                                let row_ui = Ui::new(rem, &theme_copy, corners);
+                                s.render_row(
+                                    idx,
+                                    count,
+                                    in_trash,
+                                    note,
+                                    row_height,
+                                    &terms_for_build,
+                                    now,
+                                    active_window,
+                                    &row_ui,
+                                )
+                            },
+                        ),
+                )
         };
 
-        let settings = with_tooltip(
-            bar_button(
-                button("settings", "", ButtonVariant::Secondary, cx)
-                    .accessibility_label("Settings")
-                    .debug_selector(|| "settings".into())
-                    .child(icon(IconName::Settings))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-                window,
-            ),
-            format!("Settings ({})", shortcuts::SETTINGS),
-        );
-        let empty_trash = in_trash.then(|| {
-            bar_button(
-                button("empty-trash", "Empty Trash", ButtonVariant::Outline, cx),
-                window,
+        let settings_btn = ui
+            .icon_button(
+                "settings",
+                &icons::SETTINGS,
+                "Settings",
+                &format!("Settings ({})", shortcuts::SETTINGS),
+                true,
             )
-            .debug_selector(|| "empty-trash".into())
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.ask(Confirm::EmptyTrash, window, cx);
-            }))
-        });
-        let footer = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .h(rems(BAR_HEIGHT))
-            .pl(if MAC {
-                bar_inset(window)
-            } else {
-                rems(0.0625).to_pixels(window.rem_size())
-            })
-            .pr(rems(0.5))
-            .border_t_1()
-            .border_color(t.divider())
-            .child(settings)
-            .children(empty_trash);
+            .on_press_tx(|s: &mut Self, tx: &mut Tx| s.open_settings(tx));
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w(width)
-            .h_full()
-            .border_r_1()
-            .border_color(t.divider())
-            .child(header)
-            .children(filter)
-            .child(
-                div()
-                    .debug_selector(|| "note-list".into())
-                    .flex_1()
-                    .min_h_0()
-                    .child(list),
-            )
-            .child(footer)
+        let mut footer = row()
+            .h(ui.rems(BAR_HEIGHT))
+            .w_full()
+            .center_y()
+            .justify_between()
+            .pl(if MAC { ui.bar_inset() } else { ui.rems(0.0625) })
+            .pr(ui.rems(0.5))
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.divider())
+            .child(settings_btn);
+
+        if in_trash {
+            footer = footer.child(
+                ui.button_base(
+                    "empty-trash",
+                    "Empty Trash",
+                    ButtonVariant::Outline,
+                    false,
+                    false,
+                )
+                .h(ui.rems(BAR_BUTTON_HEIGHT))
+                .radius(ui.bar_button_radius())
+                .on_press(|s: &mut Self| s.ask(Confirm::EmptyTrash)),
+            );
+        }
+
+        sidebar_col = sidebar_col.child(list_body).child(footer);
+
+        if MAC {
+            el().w(width)
+                .h_full()
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .system_material(SystemMaterial::Sidebar),
+                )
+                .child(sidebar_col.fill(t.background.alpha(macos::sidebar_opacity(t))))
+        } else {
+            sidebar_col.w(width)
+        }
     }
 
+    fn row_note(
+        &self,
+        in_trash: bool,
+        has_blank: bool,
+        filtered: Option<&[usize]>,
+        idx: usize,
+    ) -> Option<Option<&Note>> {
+        let list = if in_trash { &self.trash } else { &self.notes };
+        if let Some(indices) = filtered {
+            return Some(Some(list.get(*indices.get(idx)?)?));
+        }
+        if has_blank {
+            if idx == 0 {
+                return Some(None);
+            }
+            return Some(Some(list.get(idx - 1)?));
+        }
+        Some(Some(list.get(idx)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
-        row: usize,
+        row_idx: usize,
         count: usize,
-        selection: &Selection,
-        height: gpui_kit::Pixels,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let t = cx.omarchy().clone();
-        let selection = selection.clone();
-        let selected = selection == self.selection;
-        let note = match &selection {
-            Selection::Note(id) => self.notes.iter().find(|note| note.id == *id),
-            Selection::Trashed(id) => self.trash.iter().find(|note| note.id == *id),
-            _ => None,
+        in_trash: bool,
+        note: Option<&Note>,
+        height: f32,
+        terms: &[String],
+        now: chrono::DateTime<chrono::Local>,
+        active_window: bool,
+        ui: &Ui<'_>,
+    ) -> El {
+        let t = ui.theme;
+        let selected = match (&self.selection, note) {
+            (Selection::Blank, None) => !in_trash,
+            (Selection::Note(id), Some(note)) => !in_trash && *id == note.id,
+            (Selection::Trashed(id), Some(note)) => in_trash && *id == note.id,
+            _ => false,
         };
-        let (title, date, preview): (SharedString, SharedString, SharedString) = match note {
+        let (title, date, preview) = match note {
             Some(note) if note.title.is_empty() => (
-                "Untitled".into(),
-                format_date(note.modified, chrono::Local::now()).into(),
-                "".into(),
+                "Untitled".to_owned(),
+                format_date(note.modified, now),
+                String::new(),
             ),
             Some(note) => (
-                note.title.clone().into(),
-                format_date(note.modified, chrono::Local::now()).into(),
-                note.found_line(&self.terms(cx))
-                    .unwrap_or_else(|| note.preview.clone())
-                    .into(),
+                note.title.clone(),
+                format_date(note.modified, now),
+                note.found_line(terms)
+                    .unwrap_or_else(|| note.preview.clone()),
             ),
-            None => ("New note".into(), "".into(), "".into()),
+            None => ("New note".to_owned(), String::new(), String::new()),
         };
-        let colors = row_colors(&t, selected, macos::is_key_window(window));
-        let (above, below) = row_spacing(row, count);
-        let row = div()
-            .id(("note-row", row))
-            .debug_selector(move || format!("note-row-{row}"))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .flex_shrink_0()
+
+        let colors = row_colors(t, selected, active_window);
+        let (above, below) = row_spacing(row_idx, count);
+        let sel_click = match note {
+            Some(note) if in_trash => Selection::Trashed(note.id.clone()),
+            Some(note) => Selection::Note(note.id.clone()),
+            None => Selection::Blank,
+        };
+
+        let title_el = text(title)
+            .font(if selected {
+                ui.font_bold(0.75)
+            } else {
+                ui.font(0.75)
+            })
+            .color(colors.title)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate();
+
+        let top_line = row()
+            .w_full()
+            .center_y()
+            .gap(ui.rems(0.5))
+            .child(title_el)
+            .child(text(date).font(ui.font(0.6875)).color(colors.detail));
+
+        let mut inner = col()
+            .key(format!("note-row-{row_idx}"))
+            .role("option")
+            .a11y_selected(selected)
             .w_full()
             .h(height)
-            .px(rems(ROW_PADDING))
-            .overflow_hidden()
-            .when(ROW_INSET > 0., |row| {
-                row.rounded(gpui_kit::base::Theme::global(cx).tokens.radius.md)
+            .justify_center()
+            .px(ui.rems(ROW_PADDING))
+            .clip_soft(0.0)
+            .on_press_tx(move |s: &mut Self, tx: &mut Tx| {
+                s.restart_idle_timer(tx);
+                s.select(sel_click.clone(), tx);
             })
-            .when_some(colors.fill, |row, fill| row.bg(fill))
-            .when(!selected, |row| row.hover(|row| row.bg(t.hover_fill())))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select(selection.clone(), window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(rems(0.5))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(colors.title)
-                            .when(selected, |title| title.font_weight(FontWeight::BOLD))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(rems(0.6875))
-                            .text_color(colors.detail)
-                            .child(date),
-                    ),
-            )
-            .child(
-                div()
-                    .debug_selector(|| format!("note-row-{row}-{preview}"))
-                    .truncate()
-                    .text_size(rems(0.6875))
-                    .text_color(colors.detail)
-                    .child(preview),
+            .child(top_line);
+
+        if !preview.is_empty() {
+            inner = inner.child(
+                text(preview)
+                    .font(ui.font(0.6875))
+                    .color(colors.detail)
+                    .w_full()
+                    .truncate(),
             );
-        div()
-            .flex_shrink_0()
+        }
+
+        if ROW_INSET > 0.0 {
+            inner = inner.radius(ui.corners.md);
+        }
+        if let Some(fill) = colors.fill {
+            inner = inner.fill(fill);
+        } else {
+            inner = inner.fill(Color::TRANSPARENT).hover_fill(t.hover_fill());
+        }
+
+        el().w_full()
+            .px(ui.rems(ROW_INSET))
+            .pt(ui.rems(above))
+            .pb(ui.rems(below))
+            .child(inner)
+    }
+
+    fn render_editor_pane(&self, ui: &Ui<'_>, viewport_w: f32) -> El {
+        let t = ui.theme;
+        let dec = if self.editor.text == self.seen {
+            markdown::decorations_from(&self.parsed, t)
+        } else {
+            markdown::decorations(&self.editor.text, t)
+        };
+        let readonly = self.selection.in_trash();
+
+        let editor_field = text_input(&self.editor, ui.font(0.875))
+            .key("note-editor")
+            .label("Note")
             .w_full()
-            .px(rems(ROW_INSET))
-            .pt(rems(above))
-            .pb(rems(below))
-            .child(row)
-    }
+            .min_h(ui.rems(12.0))
+            .color(t.foreground)
+            .placeholder("Start typing…", t.placeholder())
+            .caret_color(t.foreground)
+            .selection_color(t.editor_selection())
+            .return_inserts_newline(true)
+            .read_only(readonly)
+            .wrap()
+            .spans(dec.spans)
+            .strikes(dec.strikes)
+            .on_edit(|s: &mut Self| &mut s.editor)
+            .on_input_change(|s: &mut Self, tx: &mut Tx| {
+                s.check_editor_changed(tx);
+            })
+            .on_input_key(|s: &mut Self, ev, tx| s.on_editor_key(ev, tx));
 
-    fn editor_pane(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let editor = self.editor.clone();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
+        let mut editor_area = col()
+            .key("editor-scroll")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .pl(ui.rems(1.5))
+            .pt(ui.rems(1.25))
+            .pr(ui.rems(NOTE_RIGHT))
+            .pb(ui.rems(1.25))
+            .scroll(ScrollSpec::default())
+            .on_press_tx(|s: &mut Self, tx: &mut Tx| {
+                s.restart_idle_timer(tx);
+                s.focus_content(tx);
+            })
+            .child(editor_field);
+
+        if title_bar::DRAWN {
+            editor_area = el()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(editor_area.w_full().h_full())
+                .child(
+                    title_bar::drag_area()
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h(ui.rems(1.25)),
+                );
+        }
+
+        col()
+            .grow(1.0)
+            .min_w(0.0)
             .h_full()
-            .bg(desktop::content_background(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .pl(rems(1.5))
-                    .pt(rems(1.25))
-                    .text_size(rems(0.875))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        editor.update(cx, |state, cx| state.focus(window, cx));
-                    })
-                    .child(
-                        div()
-                            .debug_selector(|| "note-editor".into())
-                            .size_full()
-                            .child(Editor::new(&self.editor)),
-                    )
-                    .when(title_bar::DRAWN, |pane| {
-                        pane.relative().child(
-                            self.title_bar
-                                .drag_area()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(rems(1.25)),
-                        )
-                    }),
-            )
-            .child(self.status_strip(window, cx))
+            .fill(desktop::content_background(t))
+            .child(editor_area)
+            .child(self.render_status_strip(ui, viewport_w))
     }
 
-    fn status_strip(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let t = cx.omarchy().clone();
-        let problem = self.problem.as_ref().or(self.settings_problem.as_ref());
-        let status = match (problem, &self.notice, self.copied, &self.selection) {
-            (Some(problem), ..) => div()
-                .debug_selector(|| "status-problem".into())
-                .text_color(t.danger)
-                .child(problem.clone()),
-            (None, Some(notice), ..) => div()
-                .debug_selector(|| "status-notice".into())
-                .child(notice.clone()),
-            (None, None, Some(format), _) => div().child(format!("Copied as {}", format.label())),
+    fn render_status_strip(&self, ui: &Ui<'_>, viewport_w: f32) -> El {
+        let t = ui.theme;
+        let narrow = self.is_narrow(viewport_w);
+        let problem = self.problem.as_deref().or(self.settings_problem.as_deref());
+
+        let status = match (
+            problem,
+            self.notice.as_deref(),
+            self.copied,
+            &self.selection,
+        ) {
+            (Some(problem), ..) => text(problem)
+                .key("status-problem")
+                .font(ui.font(0.6875))
+                .color(t.danger)
+                .truncate(),
+            (None, Some(notice), ..) => text(notice)
+                .key("status-notice")
+                .font(ui.font(0.6875))
+                .color(t.secondary)
+                .truncate(),
+            (None, None, Some(format), _) => text(format!("Copied as {}", format.label()))
+                .key("status-copied")
+                .font(ui.font(0.6875))
+                .color(t.secondary)
+                .truncate(),
             (None, None, None, Selection::Note(_)) => match &self.loaded {
-                Some(loaded) => div().child(format!(
+                Some(loaded) => text(format!(
                     "Saved · {}",
                     format_date(loaded.modified, chrono::Local::now())
-                )),
-                None => div(),
+                ))
+                .key("status-saved")
+                .font(ui.font(0.6875))
+                .color(t.secondary)
+                .truncate(),
+                None => el().key("status-empty"),
             },
-            (None, None, None, Selection::Trashed(_)) => div().child("In the Trash"),
-            _ => div(),
+            (None, None, None, Selection::Trashed(_)) => text("In the Trash")
+                .key("status-trashed")
+                .font(ui.font(0.6875))
+                .color(t.secondary)
+                .truncate(),
+            _ => el().key("status-empty"),
         };
-        let actions = div().flex().flex_shrink_0().gap(rems(0.25));
-        let actions = match self.selection.clone() {
-            Selection::Note(_) => actions.child(with_tooltip(
-                bar_button(
-                    button("move-to-trash", "", ButtonVariant::Secondary, cx),
-                    window,
-                )
-                .accessibility_label("Move to Trash")
-                .debug_selector(|| "move-to-trash".into())
-                .child(icon(IconName::Trash))
-                .on_click(cx.listener(|this, _, window, cx| this.move_to_trash(window, cx))),
-                format!("Move to Trash ({})", shortcuts::MOVE_TO_TRASH),
-            )),
-            Selection::Trashed(id) => {
-                let restore = id.clone();
-                actions
-                    .child(
-                        bar_button(
-                            button("restore", "Restore", ButtonVariant::Secondary, cx),
-                            window,
-                        )
-                        .debug_selector(|| "restore".into())
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.restore(restore.clone(), window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        bar_button(
-                            button(
-                                "delete-forever",
-                                "Delete forever",
-                                ButtonVariant::Danger,
-                                cx,
-                            ),
-                            window,
-                        )
-                        .debug_selector(|| "delete-forever".into())
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.ask_to_delete_forever(id.clone(), window, cx);
-                            },
-                        )),
-                    )
-            }
-            _ => actions,
-        };
-        let copy = match self.selection {
+
+        let show_copy = match self.selection {
             Selection::Blank => false,
             Selection::Note(_) => true,
-            Selection::Trashed(_) => !is_narrow(window),
-        }
-        .then(|| self.copy_buttons(window, cx));
-        let copying = copy.is_some();
-        let noted = self.selection != Selection::Blank;
-        let words = (!is_narrow(window) && (noted || self.words > 0)).then(|| {
-            div()
-                .debug_selector(|| "word-count".into())
-                .child(match self.words {
-                    1 => "1 word".to_owned(),
-                    words => format!("{words} words"),
-                })
-        });
-        self.copy_menu_open &= copying;
-        let left = div()
-            .flex()
-            .items_center()
-            .gap(rems(0.75))
-            .min_w_0()
-            .children(copy)
-            .child(div().truncate().child(status));
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap(rems(0.75))
-            .h(rems(BAR_HEIGHT))
-            .pl(rems(if copying { 0.8125 } else { 1.5 }))
-            .pr(if MAC {
-                bar_inset(window)
-            } else {
-                rems(0.125).to_pixels(window.rem_size())
-            })
-            .border_t_1()
-            .border_color(t.divider())
-            .text_size(rems(0.6875))
-            .text_color(t.secondary)
-            .child(left)
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(rems(0.5))
-                    .when(!noted, |right| right.pr(rems(0.625)))
-                    .children(words)
-                    .child(actions),
-            )
-    }
-
-    fn copy_buttons(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let format = self.config.copy_as;
-        let pressed = cx.omarchy().pressed_fill();
-        let label = format!("Copy as {}", format.label());
-        let copy = with_tooltip(
-            bar_button(
-                button("copy-note", "", ButtonVariant::Secondary, cx),
-                window,
-            )
-            .accessibility_label(label.clone())
-            .debug_selector(|| "copy-note".into())
-            .child(
-                icon(if self.copied.is_some() {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .size(rems(0.875)),
-            )
-            .child("Copy")
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.copy_note(format, cx);
-                this.focus_content(window, cx);
-            })),
-            format!("{label} ({})", shortcuts::COPY_NOTE),
-        );
-        let trigger = bar_button(button("copy-as", "", ButtonVariant::Secondary, cx), window)
-            .accessibility_label("Choose what to copy")
-            .debug_selector(|| "copy-as".into())
-            .px(rems(0.125))
-            .styles(move |styles| styles.selected(move |style| style.bg(pressed)))
-            .child(icon(IconName::ChevronUp).size(rems(0.875)));
-        let trigger = if self.copy_menu_open {
-            trigger
-        } else {
-            with_tooltip(trigger, "Copy as…")
+            Selection::Trashed(_) => !narrow,
         };
-        let (chosen, changed) = (cx.entity(), cx.entity());
-        let formats = menu(
-            "copy-formats",
-            trigger,
-            CopyFormat::ALL
-                .map(|option| {
-                    MenuItem::new(format!("Copy as {}", option.label())).checked(option == format)
-                })
-                .to_vec(),
-            move |index, _, cx| {
-                chosen.update(cx, |this, cx| this.copy_note(CopyFormat::ALL[index], cx));
-            },
-        )
-        .anchor(Anchor::BottomLeft)
-        .open(self.copy_menu_open)
-        .on_open_change(move |open, window, cx| {
-            changed.update(cx, |this, cx| {
-                this.copy_menu_open = *open;
-                if !*open {
-                    this.focus_content(window, cx);
-                }
-                cx.notify();
-            });
-        });
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .child(copy)
-            .child(formats)
+        let noted = self.selection != Selection::Blank;
+
+        let mut left = row().grow(1.0).min_w(0.0).center_y().gap(ui.rems(0.75));
+        if show_copy {
+            left = left.child(self.render_copy_buttons(ui));
+        }
+        left = left.child(status);
+
+        let mut actions = row().center_y().gap(ui.rems(0.25));
+        match self.selection.clone() {
+            Selection::Note(_) => {
+                actions = actions.child(
+                    ui.icon_button(
+                        "move-to-trash",
+                        &icons::TRASH,
+                        "Move to Trash",
+                        &format!("Move to Trash ({})", shortcuts::MOVE_TO_TRASH),
+                        true,
+                    )
+                    .on_press_tx(|s: &mut Self, tx: &mut Tx| s.move_to_trash(tx)),
+                );
+            }
+            Selection::Trashed(id) => {
+                let restore_id = id.clone();
+                actions = actions
+                    .child(
+                        ui.button_base(
+                            "restore",
+                            "Restore",
+                            ButtonVariant::Secondary,
+                            false,
+                            false,
+                        )
+                        .h(ui.rems(BAR_BUTTON_HEIGHT))
+                        .radius(ui.bar_button_radius())
+                        .on_press_tx(move |s: &mut Self, tx: &mut Tx| {
+                            s.restore(restore_id.clone(), tx);
+                        }),
+                    )
+                    .child(
+                        ui.button_base(
+                            "delete-forever",
+                            "Delete forever",
+                            ButtonVariant::Danger,
+                            false,
+                            false,
+                        )
+                        .h(ui.rems(BAR_BUTTON_HEIGHT))
+                        .radius(ui.bar_button_radius())
+                        .on_press(move |s: &mut Self| {
+                            s.ask_to_delete_forever(id.clone());
+                        }),
+                    );
+            }
+            Selection::Blank => {}
+        }
+
+        let mut right =
+            row()
+                .center_y()
+                .gap(ui.rems(0.5))
+                .pr(if !noted { ui.rems(0.625) } else { 0.0 });
+        if !narrow && (noted || self.words > 0) {
+            let label = match self.words {
+                1 => "1 word".to_owned(),
+                n => format!("{n} words"),
+            };
+            right = right.child(
+                text(label)
+                    .key("word-count")
+                    .font(ui.font(0.6875))
+                    .color(t.secondary),
+            );
+        }
+        right = right.child(actions);
+
+        row()
+            .h(ui.rems(BAR_HEIGHT))
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(ui.rems(0.75))
+            .pl(ui.rems(if show_copy { 0.8125 } else { 1.5 }))
+            .pr(if MAC { ui.bar_inset() } else { ui.rems(0.125) })
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.divider())
+            .child(left)
+            .child(right)
     }
 
-    fn confirm_dialog(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn render_copy_buttons(&self, ui: &Ui<'_>) -> El {
+        let t = ui.theme;
+        let format = self.config.copy_as;
+        let label = format!("Copy as {}", format.label());
+        let glyph = if self.copied.is_some() {
+            &icons::CHECK
+        } else {
+            &icons::COPY
+        };
+        let copy = ui
+            .button_base("copy-note", "", ButtonVariant::Secondary, false, false)
+            .label(&label)
+            .help(format!("{label} ({})", shortcuts::COPY_NOTE))
+            .h(ui.rems(BAR_BUTTON_HEIGHT))
+            .radius(ui.bar_button_radius())
+            .child(icon(glyph, ui.rems(0.875)).color(t.foreground))
+            .child(text("Copy").font(ui.font(0.75)).color(t.foreground))
+            .on_press_tx(move |s: &mut Self, tx: &mut Tx| {
+                s.copy_note(format, tx);
+                s.focus_content(tx);
+            });
+
+        let mut trigger = ui
+            .button_base(
+                "copy-as",
+                "",
+                ButtonVariant::Secondary,
+                self.copy_menu_open,
+                false,
+            )
+            .label("Choose what to copy")
+            .h(ui.rems(BAR_BUTTON_HEIGHT))
+            .px(ui.rems(0.25))
+            .radius(ui.bar_button_radius())
+            .child(icon(&icons::CHEVRON_UP, ui.rems(0.875)).color(t.foreground))
+            .on_press_tx(|s: &mut Self, tx: &mut Tx| {
+                s.copy_menu_open = !s.copy_menu_open;
+                if !s.copy_menu_open {
+                    s.focus_content(tx);
+                }
+            });
+        if !self.copy_menu_open {
+            trigger = trigger.help("Copy as…");
+        }
+        if self.copy_menu_open {
+            trigger = trigger.fill(t.pressed_fill());
+        }
+
+        row()
+            .key("copy-buttons")
+            .center_y()
+            .child(copy)
+            .child(trigger)
+    }
+
+    fn render_copy_menu(&self, ui: &Ui<'_>) -> Option<El> {
+        if !self.copy_menu_open || self.selection == Selection::Blank {
+            return None;
+        }
+        let current = self.config.copy_as;
+        let mut menu = ui.menu_surface("copy-formats");
+        for option in CopyFormat::ALL {
+            let label = format!("Copy as {}", option.label());
+            menu = menu.child(
+                ui.menu_row(
+                    format!("copy-format-{}", option.label()),
+                    &label,
+                    option == current,
+                )
+                .on_press_tx(move |s: &mut Self, tx: &mut Tx| {
+                    s.copy_note(option, tx);
+                    s.focus_content(tx);
+                }),
+            );
+        }
+        Some(
+            el().key("copy-menu-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("copy-menu-backdrop")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .on_press_tx(|s: &mut Self, tx: &mut Tx| {
+                            s.copy_menu_open = false;
+                            s.focus_content(tx);
+                        }),
+                )
+                .child(
+                    menu.anchored("copy-as", Side::Top, Align::Start, 4.0)
+                        .anchored_margin(8.0),
+                ),
+        )
+    }
+
+    fn render_confirm_dialog(&self, ui: &Ui<'_>) -> Option<El> {
         let confirm = self.confirm.as_ref()?;
         let (title, description, label) = match confirm {
             Confirm::DeleteForever { .. } => (
@@ -1685,312 +2053,139 @@ impl Brouyon {
                 "Empty Trash",
             ),
         };
-        let close = cx.listener(|this, confirmed: &bool, window, cx| {
-            this.answer(*confirmed, window, cx);
-        });
-        let popup = div()
-            .id("confirm-surface")
-            .occlude()
-            .max_w(relative(0.9))
+        let popup = ui
+            .dialog_popup("confirm-surface", 26.25)
+            .role("alertdialog")
+            .label(title)
+            .modal_tx(false, |s: &mut Self, tx: &mut Tx| s.answer(false, tx))
+            .child(ui.dialog_title(title))
+            .child(ui.dialog_description(description))
             .child(
-                dialog_popup(cx)
-                    .child(dialog_title(title, cx))
-                    .child(dialog_description(description, cx))
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap(ui.rems(0.5))
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(rems(0.5))
-                            .child(
-                                dialog_button("cancel", "Cancel", ButtonVariant::Secondary, cx)
-                                    .debug_selector(|| "cancel".into())
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(gpui_kit::base::actions::Cancel),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                dialog_button("confirm", label, ButtonVariant::Danger, cx)
-                                    .debug_selector(|| "confirm".into())
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(gpui_kit::base::actions::Confirm {
-                                                secondary: false,
-                                            }),
-                                            cx,
-                                        );
-                                    }),
-                            ),
+                        ui.dialog_button("cancel", "Cancel", ButtonVariant::Secondary)
+                            .on_focus_change(|s: &mut Self, focused, _| {
+                                s.confirm_cancel_focused = focused;
+                            })
+                            .on_press_tx(|s: &mut Self, tx: &mut Tx| s.answer(false, tx)),
+                    )
+                    .child(
+                        ui.dialog_button("confirm", label, ButtonVariant::Danger)
+                            .autofocus()
+                            .on_press_tx(|s: &mut Self, tx: &mut Tx| s.answer(true, tx)),
                     ),
             );
         Some(
-            alert_dialog(&self.dialog_focus, cx)
-                .popup(popup)
-                .request_close(move |confirmed, window, cx| close(&confirmed, window, cx)),
+            el().key("confirm-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(Color::BLACK.alpha(0.6))
+                .child(popup),
         )
     }
 
-    fn shortcuts_dialog(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    fn render_shortcuts_dialog(&self, ui: &Ui<'_>, viewport_h: f32) -> Option<El> {
         if !self.shortcuts_open {
             return None;
         }
-        let room = window.viewport_size().height - rems(7.).to_pixels(window.rem_size());
-        let t = cx.omarchy().clone();
-        let close = cx.listener(|this, _: &bool, window, cx| this.toggle_shortcuts(window, cx));
-        let rows = shortcuts::ALL.map(|(keys, action)| {
-            div()
-                .flex()
-                .gap(rems(1.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(rems(15.))
-                        .text_color(t.bright)
-                        .child(keys),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(t.secondary)
-                        .child(action),
-                )
-        });
-        let popup = div()
-            .id("shortcuts-surface")
-            .occlude()
-            .max_w(relative(0.9))
-            .child(
-                dialog_popup(cx)
-                    .w(rems(36.))
-                    .child(dialog_title("Keyboard shortcuts", cx))
+        let t = ui.theme;
+        let room = (viewport_h - ui.rems(7.0)).max(ui.rems(3.0));
+        let mut rows = col()
+            .key("shortcut-rows")
+            .w_full()
+            .gap(ui.rems(0.375))
+            .max_h(room)
+            .scroll(ScrollSpec::default());
+        for (keys, action) in shortcuts::ALL {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .gap(ui.rems(1.0))
                     .child(
-                        div()
-                            .id("shortcut-rows")
-                            .flex()
-                            .flex_col()
-                            .gap(rems(0.375))
-                            .max_h(room.max(rems(3.).to_pixels(window.rem_size())))
-                            .overflow_y_scroll()
-                            .children(rows),
+                        el().w(ui.rems(15.0))
+                            .child(text(keys).font(ui.font(0.75)).color(t.bright)),
+                    )
+                    .child(
+                        text(action)
+                            .font(ui.font(0.75))
+                            .color(t.secondary)
+                            .grow(1.0)
+                            .min_w(0.0),
                     ),
             );
+        }
+        let popup = ui
+            .dialog_popup("shortcuts-surface", 36.0)
+            .role("dialog")
+            .label("Keyboard shortcuts")
+            .modal_tx(true, |s: &mut Self, tx: &mut Tx| s.toggle_shortcuts(tx))
+            .child(ui.dialog_title("Keyboard shortcuts"))
+            .child(rows);
         Some(
-            dialog(&self.dialog_focus, cx)
-                .popup(popup)
-                .request_close(move |closed, window, cx| close(&closed, window, cx)),
+            el().key("shortcuts-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(Color::BLACK.alpha(0.6))
+                .on_press_tx(|s: &mut Self, tx: &mut Tx| s.toggle_shortcuts(tx))
+                .child(popup),
         )
     }
 }
 
-impl Render for Brouyon {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(px(self.config.rem_px(cx.global::<Desktop>().text_scale)));
-        self.title_bar
-            .place_buttons(rems(BAR_HEIGHT).to_pixels(window.rem_size()), window);
-        let t = cx.omarchy().clone();
-        let style = markdown::editor_style(&t);
-        let paddings = note_paddings(window);
-        self.editor.update(cx, |state, _| {
-            state.set_editor_style(style);
-            state.set_editor_paddings(paddings);
-        });
-        let sidebar = self.sidebar(window, cx);
-        let editor_pane = self.editor_pane(window, cx);
-        let dialog = self.confirm_dialog(cx);
-        let shortcuts = self.shortcuts_dialog(window, cx);
-        let view = cx.entity().downgrade();
-        let answering = self.dialog_is_open();
-        let questioning = self.confirm.is_some();
-        div()
-            .key_context(KEY_CONTEXT)
-            .relative()
-            .flex()
-            .size_full()
-            .bg(desktop::root_background(window, cx))
-            .text_color(t.foreground)
-            .font_family(t.mono_font.clone())
-            .text_size(rems(0.75))
-            .capture_key_down(cx.listener(|this, _, window, cx| {
-                this.restart_idle_timer(window, cx);
-            }))
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                this.restart_idle_timer(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close(window, cx)))
-            .when(!questioning, |root| {
-                root.on_action(cx.listener(|this, _: &ToggleShortcuts, window, cx| {
-                    this.toggle_shortcuts(window, cx);
-                }))
-            })
-            .when(!answering, |root| {
-                root.on_action(cx.listener(|this, _: &NewNote, window, cx| {
-                    this.select(Selection::Blank, window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &FindNote, window, cx| {
-                    this.open_filter(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &PreviousNote, window, cx| {
-                    this.step(false, window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &NextNote, window, cx| {
-                    this.step(true, window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &ToggleTask, window, cx| {
-                    if this.editor.focus_handle(cx).is_focused(window) {
-                        this.edit_list(lists::toggle_task, window, cx);
-                    } else {
-                        cx.propagate();
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &CopyNote, _, cx| {
-                    this.copy_note(this.config.copy_as, cx);
-                }))
-                .on_action(cx.listener(|this, _: &MoveToTrash, window, cx| {
-                    this.move_to_trash(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &ToggleTrash, window, cx| {
-                    this.toggle_trash(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &GoBack, window, cx| {
-                    if this.filter_open {
-                        this.close_filter();
-                        this.focus_content(window, cx);
-                        cx.notify();
-                    } else if this.selection.in_trash() {
-                        this.show_notes(window, cx);
-                    } else {
-                        cx.propagate();
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                    this.open_settings(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &IncreaseTextSize, _, cx| {
-                    this.set_text_percent(this.config.text_percent.larger(), cx);
-                }))
-                .on_action(cx.listener(|this, _: &DecreaseTextSize, _, cx| {
-                    this.set_text_percent(this.config.text_percent.smaller(), cx);
-                }))
-                .on_action(cx.listener(|this, _: &ResetTextSize, _, cx| {
-                    this.set_text_percent(TextPercent::default(), cx);
-                }))
-            })
-            .child(
-                // Scrolling inside the editor or list stops propagating before
-                // it would reach an ordinary listener on this root element.
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _| {
-                        window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Capture {
-                                view.update(cx, |this, cx| this.restart_idle_timer(window, cx))
-                                    .ok();
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .size_0(),
-            )
-            .child(sidebar)
-            .child(editor_pane)
-            .children(dialog)
-            .children(shortcuts)
+pub fn view(s: &Brouyon, cx: &mut Cx<Brouyon>) -> El {
+    let rem = s.config.rem_px(s.desktop.text_scale);
+    if title_bar::DRAWN {
+        cx.set_titlebar(title_bar::titlebar(BAR_HEIGHT * rem));
     }
-}
+    let accent = macos::accent_from(cx.accent());
+    let active_theme = theme::resolve(
+        s.config.theme,
+        cx.system_dark(),
+        accent,
+        &s.desktop.omarchy_theme,
+        s.desktop.font.as_deref(),
+    );
+    let corners = desktop::corners(&s.desktop);
+    let ui = Ui::new(rem, &active_theme, corners);
 
-fn is_narrow(window: &Window) -> bool {
-    window.viewport_size().width < rems(45.).to_pixels(window.rem_size())
-}
+    cx.foreground(active_theme.foreground);
+    cx.focus_ring(1.5, 1.0, active_theme.focus_border());
+    cx.press_cursor(Cursor::Pointer);
 
-const TAB_PADDING: f32 = 0.5;
+    let (viewport_w, viewport_h) = cx.window_size();
+    let fullscreen = cx.is_full_screen();
 
-fn panel_tab(
-    id: &'static str,
-    label: &'static str,
-    count: usize,
-    selected: bool,
-    enabled: bool,
-    cx: &App,
-) -> Tab {
-    let t = cx.omarchy();
-    let (hover, bright, accent) = (t.foreground, t.bright, t.accent);
-    Tab::new(id)
-        .selected(selected)
-        .disabled(!enabled)
-        .accessibility_label(format!("{label}, {count}"))
-        .debug_selector(|| id.into())
-        .relative()
+    let mut root = row()
+        .key("brouyon-root")
+        .w_full()
         .h_full()
-        .px(rems(TAB_PADDING))
-        .gap(rems(0.375))
-        .text_size(rems(0.6875))
-        .font_weight(FontWeight::BOLD)
-        .text_color(t.secondary)
-        .when(enabled && !selected, |tab| {
-            tab.hover(move |tab| tab.text_color(hover))
-        })
-        .styles(|styles| {
-            styles
-                .selected(|tab| tab.text_color(bright))
-                .disabled(|tab| tab.opacity(0.45))
-        })
-        .child(
-            div()
-                .debug_selector(move || format!("{id}-label"))
-                .child(label.to_uppercase()),
-        )
-        .when(count > 0, |tab| {
-            tab.child(
-                div()
-                    .debug_selector(move || format!("{id}-count"))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(t.secondary)
-                    .child(count.to_string()),
-            )
-        })
-        .when(selected, |tab| {
-            tab.child(
-                div()
-                    .debug_selector(move || format!("{id}-underline"))
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.))
-                    .bg(accent),
-            )
-        })
-}
+        .fill(desktop::root_background(
+            &active_theme,
+            &s.desktop,
+            s.window_focused,
+        ))
+        .on_press_tx(|s: &mut Brouyon, tx: &mut Tx| s.restart_idle_timer(tx))
+        .child(s.render_sidebar(&ui, viewport_w, fullscreen))
+        .child(s.render_editor_pane(&ui, viewport_w));
 
-fn build_editor(
-    text: &str,
-    readonly: bool,
-    window: &mut Window,
-    cx: &mut Context<Brouyon>,
-) -> Entity<EditorState> {
-    cx.new(|cx| {
-        let mut state = EditorState::new(window, cx)
-            .language(markdown::LANGUAGE)
-            .soft_wrap(true)
-            .line_number(false)
-            .folding(false)
-            .auto_close(false)
-            .indent_guides(false)
-            .searchable(false)
-            .placeholder("Start typing…")
-            .default_value(text.to_string());
-        state.set_highlighter_factory(markdown::highlighter_factory(), cx);
-        state.set_readonly(readonly, cx);
-        state
-    })
+    if let Some(copy_menu) = s.render_copy_menu(&ui) {
+        root = root.child(copy_menu);
+    }
+    if let Some(confirm) = s.render_confirm_dialog(&ui) {
+        root = root.child(confirm);
+    }
+    if let Some(shortcuts) = s.render_shortcuts_dialog(&ui, viewport_h) {
+        root = root.child(shortcuts);
+    }
+
+    root
 }
 
 fn format_date(time: SystemTime, now: chrono::DateTime<chrono::Local>) -> String {
@@ -2009,12 +2204,8 @@ fn format_date(time: SystemTime, now: chrono::DateTime<chrono::Local>) -> String
 
 #[cfg(test)]
 impl Brouyon {
-    pub fn settings_window(&self) -> Option<WindowHandle<SettingsWindow>> {
-        self.settings_window
-    }
-
-    pub fn editor_text(&self, cx: &App) -> String {
-        self.editor.read(cx).value().to_string()
+    pub fn editor_text(&self) -> &str {
+        &self.editor.text
     }
 
     pub fn is_blank(&self) -> bool {
@@ -2025,8 +2216,63 @@ impl Brouyon {
         self.notes.iter().map(|note| note.title.clone()).collect()
     }
 
-    pub fn has_problem(&self) -> bool {
-        self.problem.is_some()
+    pub fn set_desktop_for_test(&mut self, desktop: Desktop) {
+        self.desktop = desktop.clone();
+        *self.desktop_shared.lock().unwrap() = desktop;
+    }
+
+    pub fn open_shortcuts_for_test(&mut self) {
+        self.shortcuts_open = true;
+    }
+
+    pub fn open_confirm_empty_trash_for_test(&mut self) {
+        self.confirm = Some(Confirm::EmptyTrash);
+    }
+
+    pub fn load_markdown_demo_for_test(&mut self) {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        let md_note = "# Ideas for the weekend\n\nWalk to the old mill if it stays dry.\n\nOtherwise the **market**, and the *bakery* on the way back.\n\n## To bring\n\n- [x] Thermos\n- [ ] Rain jacket\n- [ ] Map of the valley\n\n> Leave before the bakery sells out.\n\nAsk about the `opening hours` on Sunday.";
+        self.notes = vec![
+            Note::new(
+                NoteId::parse("2026-11-18 13-06-00.md").unwrap(),
+                md_note.into(),
+                now,
+            ),
+            Note::new(
+                NoteId::parse("2026-11-17 10-00-00.md").unwrap(),
+                "# Book recommendations\nfrom the club".into(),
+                now - day,
+            ),
+            Note::new(
+                NoteId::parse("2026-11-15 10-00-00.md").unwrap(),
+                "# Fix the shelf in the hallway\nTwo screws are missing".into(),
+                now - day * 3,
+            ),
+            Note::new(
+                NoteId::parse("2026-11-13 10-00-00.md").unwrap(),
+                "# Questions for the plumber\nWhy does the tap drip at night?".into(),
+                now - day * 5,
+            ),
+        ];
+        self.selection = Selection::Note(NoteId::parse("2026-11-18 13-06-00.md").unwrap());
+        self.loaded = Some(Loaded {
+            text: md_note.into(),
+            modified: now,
+        });
+        self.editor = TextEdit::new(md_note);
+        self.sync_seen();
+        self.initial_focus_pending = false;
+    }
+
+    pub fn set_theme_for_test(&mut self, mode: ThemeMode) {
+        self.config.theme = mode;
+    }
+
+    pub fn open_find_for_test(&mut self, query: &str) {
+        self.filter_open = true;
+        self.filter = TextEdit::new(query);
+        self.listed_for = store::terms(query);
     }
 }
 
@@ -2034,2638 +2280,597 @@ impl Brouyon {
 pub(crate) mod tests {
     use super::*;
     use crate::desktop::Transparency;
-    use crate::store::testing::{at_gap, every_gap_was_reached};
-    use chrono::TimeZone;
-    use gpui_kit::{
-        EntityInputHandler, Focusable, Modifiers, TestAppContext, VisualTestContext, point, px,
-    };
-    use std::{
-        fs::{self, File},
-        path::{Path, PathBuf},
-    };
+    use rune::{App, AppSpec, Env, Mods, Runtime, clipboard};
+    use std::fs;
 
-    const IDLE: Duration = Duration::from_secs(300);
-
-    pub(crate) fn open(
-        cx: &mut TestAppContext,
-    ) -> (tempfile::TempDir, Entity<Brouyon>, &mut VisualTestContext) {
-        open_with(cx, tempfile::tempdir().unwrap())
+    thread_local! {
+        static TEST_STATE: std::cell::RefCell<Option<Brouyon>> = const { std::cell::RefCell::new(None) };
     }
 
-    pub(crate) fn open_with(
-        cx: &mut TestAppContext,
-        dir: tempfile::TempDir,
-    ) -> (tempfile::TempDir, Entity<Brouyon>, &mut VisualTestContext) {
-        // As `main` starts. This also ends `gpui_omarchy::init`'s watch on the real home.
-        cx.update(|cx| {
-            gpui_omarchy::init(cx);
-            init(cx);
-            apply_theme(ThemeMode::Omarchy, cx);
-            macos::bind_editor_keys(cx);
+    fn init_test_brouyon() -> Brouyon {
+        TEST_STATE
+            .with(|slot| slot.borrow_mut().take())
+            .expect("test state initialized")
+    }
+
+    fn test_app(dir: &std::path::Path) -> (App<Brouyon>, clipboard::MemoryClipboard) {
+        let store = Store::open(&NotesDir::try_new(dir).unwrap()).unwrap();
+        let config = Config::for_test(dir);
+        let desktop = Desktop::default();
+        TEST_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(Brouyon::new(store, config, desktop, None));
         });
-        let store = Store::open(&NotesDir::new(dir.path())).unwrap();
-        let config = Config::for_test(dir.path());
-        let (view, cx) =
-            cx.add_window_view(move |window, cx| Brouyon::new(store, config, window, cx));
-        draw(cx);
-        (dir, view, cx)
-    }
-
-    pub(crate) fn draw(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    }
-
-    /// Runs everything due within `duration`, then redraws so the current editor
-    /// is registered as the window's text input.
-    pub(crate) fn wait(cx: &mut VisualTestContext, duration: Duration) {
-        cx.executor().advance_clock(duration);
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    pub(crate) fn type_and_save(cx: &mut VisualTestContext, text: &str) {
-        cx.simulate_input(text);
-        wait(cx, SAVE_DELAY);
-    }
-
-    pub(crate) fn on_this_system(keystrokes: &str) -> String {
-        if MAC {
-            keystrokes.replace("ctrl-", "cmd-")
-        } else {
-            keystrokes.to_owned()
-        }
-    }
-
-    pub(crate) fn keys(cx: &mut VisualTestContext, keystrokes: &str) {
-        cx.simulate_keystrokes(&on_this_system(keystrokes));
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    pub(crate) fn note_texts(dir: &Path) -> Vec<String> {
-        texts_in(dir)
-    }
-
-    fn trashed_texts(dir: &Path) -> Vec<String> {
-        texts_in(&dir.join(".trash"))
-    }
-
-    fn texts_in(dir: &Path) -> Vec<String> {
-        let mut texts: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_file())
-            .map(|path| fs::read_to_string(path).unwrap())
-            .collect();
-        texts.sort();
-        texts
-    }
-
-    fn selection(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> Selection {
-        cx.update(|_, cx| view.read(cx).selection.clone())
-    }
-
-    fn editor_text(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> String {
-        cx.update(|_, cx| view.read(cx).editor.read(cx).value().to_string())
-    }
-
-    fn titles(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> Vec<String> {
-        cx.update(|_, cx| {
-            view.read(cx)
-                .notes
-                .iter()
-                .map(|note| note.title.clone())
-                .collect()
-        })
-    }
-
-    #[gpui_kit::test]
-    fn launching_opens_a_focused_blank_note_and_writes_nothing(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(editor_text(&view, cx), "");
-        assert!(note_texts(dir.path()).is_empty());
-        cx.update(|window, cx| {
-            let focus = view.read(cx).editor.read(cx).focus_handle(cx);
-            assert!(focus.is_focused(window));
-        });
-        wait(cx, IDLE * 2);
-        assert!(note_texts(dir.path()).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn existing_notes_are_listed_but_the_app_still_opens_blank(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("old.md"), "# Old note\nbody").unwrap();
-        let (_dir, view, cx) = open_with(cx, dir);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(titles(&view, cx), ["Old note"]);
-    }
-
-    #[gpui_kit::test]
-    fn typing_saves_only_after_a_pause(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        cx.simulate_input("hel");
-        wait(cx, SAVE_DELAY / 2);
-        cx.simulate_input("lo");
-        wait(cx, SAVE_DELAY / 2);
-        assert!(note_texts(dir.path()).is_empty(), "still within the pause");
-
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["hello"]);
-        assert!(matches!(selection(&view, cx), Selection::Note(_)));
-        assert_eq!(titles(&view, cx), ["hello"]);
-        assert_eq!(
-            editor_text(&view, cx),
-            "hello",
-            "keeps editing the same text"
-        );
-
-        type_and_save(cx, " world");
-        assert_eq!(note_texts(dir.path()), ["hello world"], "no second file");
-    }
-
-    fn compose(view: &Entity<Brouyon>, cx: &mut VisualTestContext, text: &str) {
-        with_input_method(view, cx, |state, window, cx| {
-            state.replace_and_mark_text_in_range(None, text, None, window, cx);
-        });
-    }
-
-    fn keep_composed(view: &Entity<Brouyon>, cx: &mut VisualTestContext) {
-        with_input_method(view, cx, |state, window, cx| state.unmark_text(window, cx));
-    }
-
-    fn with_input_method(
-        view: &Entity<Brouyon>,
-        cx: &mut VisualTestContext,
-        act: impl FnOnce(&mut EditorState, &mut Window, &mut Context<EditorState>),
-    ) {
-        cx.update(|window, cx| {
-            let editor = view.read(cx).editor.clone();
-            editor.update(cx, |state, cx| act(state, window, cx));
-        });
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    #[gpui_kit::test]
-    fn composed_text_is_saved_after_a_pause(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        compose(&view, cx, "compos");
-        wait(cx, SAVE_DELAY / 2);
-        compose(&view, cx, "composed");
-        keep_composed(&view, cx);
-        wait(cx, SAVE_DELAY / 2);
-        assert!(note_texts(dir.path()).is_empty(), "still within the pause");
-
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["composed"]);
-        assert_eq!(titles(&view, cx), ["composed"]);
-    }
-
-    #[gpui_kit::test]
-    fn composed_text_is_saved_when_leaving_the_note(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        compose(&view, cx, "composed");
-        keep_composed(&view, cx);
-        keys(cx, "ctrl-n");
-        assert_eq!(editor_text(&view, cx), "");
-        assert_eq!(note_texts(dir.path()), ["composed"]);
-    }
-
-    #[gpui_kit::test]
-    fn composed_text_is_saved_when_the_window_closes(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        compose(&view, cx, "composed");
-        keep_composed(&view, cx);
-        assert!(cx.simulate_close());
-        assert_eq!(note_texts(dir.path()), ["composed"]);
-    }
-
-    #[gpui_kit::test]
-    fn a_composition_cut_short_or_taken_back_leaves_what_is_on_screen(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "typed");
-        compose(&view, cx, " and");
-        keys(cx, "ctrl-n");
-        assert_eq!(note_texts(dir.path()), ["typed and"], "left half-way");
-
-        compose(&view, cx, "n");
-        wait(cx, SAVE_DELAY);
-        compose(&view, cx, "");
-        assert_eq!(editor_text(&view, cx), "");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["typed and"], "taken back");
-    }
-
-    #[gpui_kit::test]
-    fn widgets_have_the_mono_font_from_the_start(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_omarchy::init(cx);
-            init(cx);
-            apply_theme(ThemeMode::Omarchy, cx);
-        });
-        cx.run_until_parked();
-        let mono = Theme::tokyo_night().mono_font;
-        cx.update(|cx| {
-            assert_eq!(cx.omarchy().font, mono);
-            assert_eq!(cx.omarchy().mono_font, mono);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn the_preview_follows_the_note_as_it_is_typed(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        let first_preview =
-            |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).notes[0].preview.clone());
-
-        type_and_save(cx, "A title");
-        assert_eq!(first_preview(cx), "");
-
-        type_and_save(cx, "\nthe line under it");
-        assert_eq!(first_preview(cx), "the line under it");
-    }
-
-    #[gpui_kit::test]
-    fn emptying_a_note_removes_its_file_and_undo_brings_it_back(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "short lived");
-        assert_eq!(note_texts(dir.path()).len(), 1);
-
-        keys(cx, "ctrl-a backspace");
-        wait(cx, SAVE_DELAY);
-        assert!(note_texts(dir.path()).is_empty());
-        assert!(titles(&view, cx).is_empty());
-        assert_eq!(selection(&view, cx), Selection::Blank);
-
-        keys(cx, "ctrl-z");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["short lived"]);
-    }
-
-    #[gpui_kit::test]
-    fn whitespace_alone_never_creates_a_file(cx: &mut TestAppContext) {
-        let (dir, _view, cx) = open(cx);
-        type_and_save(cx, "   \n  ");
-        assert!(note_texts(dir.path()).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn the_idle_delay_saves_and_moves_to_a_blank_note(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        cx.simulate_input("unfinished");
-        wait(cx, IDLE);
-        assert_eq!(note_texts(dir.path()), ["unfinished"]);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(editor_text(&view, cx), "");
-        assert_eq!(titles(&view, cx), ["unfinished"]);
-        cx.update(|window, cx| {
-            let focus = view.read(cx).editor.read(cx).focus_handle(cx);
-            assert!(focus.is_focused(window), "ready to type again");
-        });
-
-        type_and_save(cx, "next thought");
-        assert_eq!(note_texts(dir.path()), ["next thought", "unfinished"]);
-    }
-
-    #[gpui_kit::test]
-    fn keys_clicks_and_scrolling_all_postpone_the_idle_move(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        type_and_save(cx, "still here");
-        let almost = IDLE - Duration::from_secs(10);
-        let is_blank = |cx: &mut VisualTestContext| selection(&view, cx) == Selection::Blank;
-
-        wait(cx, almost);
-        keys(cx, "left");
-        wait(cx, almost);
-        assert!(!is_blank(cx), "a key restarted the timer");
-
-        cx.simulate_mouse_down(
-            point(px(600.), px(100.)),
-            gpui_kit::MouseButton::Left,
-            Modifiers::default(),
-        );
-        cx.simulate_mouse_up(
-            point(px(600.), px(100.)),
-            gpui_kit::MouseButton::Left,
-            Modifiers::default(),
-        );
-        wait(cx, almost);
-        assert!(!is_blank(cx), "a click restarted the timer");
-
-        cx.simulate_event(ScrollEvent {
-            position: point(px(600.), px(100.)),
-            ..Default::default()
-        });
-        wait(cx, almost);
-        assert!(!is_blank(cx), "scrolling restarted the timer");
-
-        wait(cx, Duration::from_secs(20));
-        assert!(is_blank(cx), "with no more activity the timer fires");
-    }
-
-    #[gpui_kit::test]
-    fn reading_an_old_note_also_returns_to_blank_when_idle(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("old.md"), "old").unwrap();
-        let (_dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        assert_eq!(selection(&view, cx), Selection::Note("old.md".into()));
-        assert_eq!(editor_text(&view, cx), "old");
-        wait(cx, IDLE);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-    }
-
-    #[gpui_kit::test]
-    fn undo_in_a_new_blank_note_cannot_bring_back_the_previous_note(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "private");
-        keys(cx, "ctrl-n");
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        keys(cx, "ctrl-z");
-        assert_eq!(editor_text(&view, cx), "");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["private"]);
-    }
-
-    #[gpui_kit::test]
-    fn notes_are_spaced_and_set_in_as_the_look_has_it(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        for n in 1..=60 {
-            fs::write(dir.path().join(format!("{n}.md")), "a note").unwrap();
-        }
-        let (_dir, _view, cx) = open_with(cx, dir);
-        let list = cx.debug_bounds("note-list").unwrap();
-        let (first, second) = (
-            cx.debug_bounds("note-row-0").unwrap(),
-            cx.debug_bounds("note-row-1").unwrap(),
-        );
-        cx.simulate_event(ScrollEvent {
-            position: list.center(),
-            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
-            ..Default::default()
-        });
-        draw(cx);
-        let last = cx.debug_bounds("note-row-60").unwrap();
-
-        let spaced = |space: Pixels| match MAC {
-            true => space > px(0.),
-            false => space.abs() < px(0.5),
+        let spec = AppSpec {
+            poll: Some(|s: &mut Brouyon, now, tx| s.poll(now, tx)),
+            ..AppSpec::new("Brouyon", (1060.0, 760.0), init_test_brouyon, view)
         };
-        let gap = second.top() - first.bottom();
-        let above = first.top() - list.top();
-        let below = list.bottom() - last.bottom();
-        assert!(spaced(gap), "{gap:?} between two");
-        assert!(spaced(first.left()), "{:?} at the side", first.left());
-        assert!(spaced(above - gap), "{above:?} above the first");
-        assert!(spaced(below - gap), "{below:?} below the last");
+        let app = App::new(spec)
+            .on_focus(|s: &mut Brouyon, focused, tx| s.on_focus(focused, tx))
+            .on_key_capture(|s: &mut Brouyon, ev, tx| s.on_key_capture(ev, tx))
+            .on_close_request(|s: &mut Brouyon, tx| s.on_close_request(tx))
+            .on_close(|s: &mut Brouyon, _| s.on_close());
+        (app, clipboard::memory())
     }
 
-    #[gpui_kit::test]
-    fn without_appkit_the_window_is_in_front_when_gpui_says_so(cx: &mut TestAppContext) {
-        let (_dir, _view, cx) = open(cx);
-        let in_front =
-            |cx: &mut VisualTestContext| cx.update(|window, _| macos::is_key_window(window));
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        assert!(in_front(cx));
-        cx.deactivate_window();
-        assert!(!in_front(cx));
+    fn headless(dir: &std::path::Path) -> (Runtime<Brouyon>, clipboard::MemoryClipboard) {
+        let (app, board) = test_app(dir);
+        let mut rt = app.headless_runtime((1060.0, 760.0), Env::new(true, 1.0));
+        rt.use_clipboard(&board);
+        rt.frame(0.0);
+        rt.frame(0.01);
+        (rt, board)
     }
 
-    #[gpui_kit::test]
-    fn the_note_scrollbar_runs_along_the_window_edge(cx: &mut TestAppContext) {
-        let (_dir, _view, cx) = open(cx);
-        let width = cx.update(|window, _| window.viewport_size().width);
-        let editor = cx.debug_bounds("note-editor").unwrap();
-        assert_eq!(editor.right(), width);
+    fn cmd_mods(shift: bool) -> Mods {
+        Mods {
+            cmd: true,
+            ctrl: !MAC,
+            logo: MAC,
+            shift,
+            alt: false,
+        }
+    }
+
+    fn type_text(rt: &mut Runtime<Brouyon>, s: &str, t: &mut f64) {
+        for ch in s.chars() {
+            *t += 0.01;
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(*t);
+        }
     }
 
     #[test]
-    fn the_shown_note_stands_out() {
-        let t = Theme::flexoki_light();
-        let plain = row_colors(&t, false, true);
-        assert!(plain.fill.is_none());
-        let shown = row_colors(&t, true, true);
-        if MAC {
-            assert_eq!(shown.fill, Some(t.accent));
-            assert_eq!(shown.title, t.on_accent, "readable on the accent");
-            assert_eq!(row_colors(&t, true, false).fill, Some(t.selected_fill()));
-        } else {
-            assert_eq!(shown.fill, Some(t.hover_fill()));
-            assert_eq!(shown.title, t.accent);
-        }
-    }
-
-    #[gpui_kit::test]
-    fn undo_cannot_cross_between_existing_notes(cx: &mut TestAppContext) {
+    fn opens_blank_and_autosaves_typed_note() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.md"), "aaa").unwrap();
-        let (dir, view, cx) = open_with(cx, dir);
-        type_and_save(cx, "bbb");
-        keys(cx, "alt-down");
-        assert_eq!(editor_text(&view, cx), "aaa");
-        keys(cx, "ctrl-z");
-        assert_eq!(editor_text(&view, cx), "aaa");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["aaa", "bbb"]);
+        let (mut rt, _) = headless(dir.path());
+        assert!(rt.state.is_blank());
+        assert!(rt.state.editor.focused);
+
+        let mut t = 0.02;
+        type_text(&mut rt, "# Hello\nBody line", &mut t);
+        assert_eq!(rt.state.editor_text(), "# Hello\nBody line");
+        assert_eq!(rt.state.words, 3);
+
+        t += 0.5;
+        rt.frame(t);
+        assert!(!rt.state.is_blank());
+        assert_eq!(rt.state.note_titles(), vec!["Hello"]);
     }
 
-    #[gpui_kit::test]
-    fn switching_notes_saves_immediately_and_loads_without_marking_dirty(cx: &mut TestAppContext) {
+    #[test]
+    fn ime_commit_is_saved_and_counted() {
         let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("old.md");
-        fs::write(&old, "old").unwrap();
-        File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .unwrap();
-        let (dir, view, cx) = open_with(cx, dir);
+        let (mut rt, _) = headless(dir.path());
+        rt.ime(rune::Ime::Preedit(
+            "にほん".into(),
+            Some((9, 9)),
+            Vec::new(),
+        ));
+        rt.frame(0.05);
+        rt.ime(rune::Ime::Commit("日本語 テスト".into()));
+        rt.frame(0.10);
+        assert_eq!(rt.state.words, 2);
 
-        cx.simulate_input("typed just now");
-        keys(cx, "alt-down");
-        assert_eq!(note_texts(dir.path()), ["old", "typed just now"]);
-        assert_eq!(editor_text(&view, cx), "old", "moved to the note below");
-
-        wait(cx, SAVE_DELAY);
-        assert_eq!(
-            fs::metadata(&old).unwrap().modified().unwrap(),
-            SystemTime::UNIX_EPOCH
-        );
+        rt.frame(0.60);
+        assert!(!rt.state.is_blank());
+        assert_eq!(rt.state.note_titles(), vec!["日本語 テスト"]);
     }
 
-    #[gpui_kit::test]
-    fn looking_at_a_note_or_following_its_file_never_rewrites_it(cx: &mut TestAppContext) {
+    #[test]
+    fn enter_continues_lists_and_ctrl_enter_ticks_tasks() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("note.md");
-        let dated = |text: &str, seconds| {
-            fs::write(&path, text).unwrap();
-            let file = File::options().write(true).open(&path).unwrap();
-            let date = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-            file.set_modified(date).unwrap();
-            date
-        };
-        let mut date = dated("one\r\n\ttwo  \n\n", 1);
-        let (_dir, view, cx) = open_with(cx, dir);
-        let date_once_left = |cx: &mut VisualTestContext| {
-            wait(cx, IDLE);
-            assert_eq!(selection(&view, cx), Selection::Blank);
-            fs::metadata(&path).unwrap().modified().unwrap()
-        };
-        keys(cx, "alt-down");
-        assert_eq!(editor_text(&view, cx), "one\r\n\ttwo  \n\n");
-        keys(cx, "right shift-down");
-        assert_eq!(date_once_left(cx), date);
-
-        keys(cx, "alt-down");
-        for (text, seconds) in [("three\r\n", 2), ("four\r\n", 3)] {
-            keys(cx, "right shift-down");
-            date = dated(text, seconds);
-            notice_changes(&view, cx);
-            assert_eq!(editor_text(&view, cx), text);
-        }
-        keys(cx, "right shift-down");
-        assert_eq!(date_once_left(cx), date);
-    }
-
-    #[gpui_kit::test]
-    fn choosing_the_open_note_again_keeps_its_cursor_and_undo(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        type_and_save(cx, "one two");
-        keys(cx, "left left");
-        click("note-row-0", cx);
-        assert_eq!(cursor(&view, cx), 5);
-        keys(cx, "ctrl-z");
-        assert_eq!(editor_text(&view, cx), "");
-    }
-
-    #[gpui_kit::test]
-    fn arrow_shortcuts_walk_the_list_and_up_from_the_top_reaches_blank(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        for text in ["first", "second"] {
-            type_and_save(cx, text);
-            keys(cx, "ctrl-n");
-        }
-        assert_eq!(titles(&view, cx), ["second", "first"]);
-        keys(cx, "alt-down");
-        assert_eq!(editor_text(&view, cx), "second");
-        keys(cx, "alt-down");
-        assert_eq!(editor_text(&view, cx), "first");
-        keys(cx, "alt-down");
-        assert_eq!(editor_text(&view, cx), "first", "stays on the last note");
-        keys(cx, "alt-up alt-up");
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        keys(cx, "alt-up");
-        assert_eq!(selection(&view, cx), Selection::Blank, "stays on blank");
-    }
-
-    #[gpui_kit::test]
-    fn the_new_note_shortcut_works_while_typing_in_the_editor(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        cx.simulate_input("just typed");
-        keys(cx, "ctrl-n");
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(editor_text(&view, cx), "");
-        assert_eq!(note_texts(dir.path()), ["just typed"]);
-    }
-
-    #[gpui_kit::test]
-    fn trash_and_restore_round_trip(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "keep me");
-
-        keys(cx, "ctrl-shift-backspace");
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert!(note_texts(dir.path()).is_empty());
-        assert_eq!(trashed_texts(dir.path()), ["keep me"]);
-
-        keys(cx, "ctrl-shift-t");
-        assert!(selection(&view, cx).in_trash());
-        assert_eq!(editor_text(&view, cx), "keep me");
-
-        click("restore", cx);
-        assert!(matches!(selection(&view, cx), Selection::Note(_)));
-        assert_eq!(note_texts(dir.path()), ["keep me"]);
-        assert!(trashed_texts(dir.path()).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn the_buttons_in_the_bottom_corners_keep_as_far_from_both_edges(cx: &mut TestAppContext) {
-        if !MAC {
-            return;
-        }
-        let (_dir, _view, cx) = open(cx);
-        type_and_save(cx, "keep me");
-        let window = cx.update(|window, _| window.viewport_size());
-        let settings = cx.debug_bounds("settings").unwrap();
-        let trash = cx.debug_bounds("move-to-trash").unwrap();
-        for (bottom, side) in [
-            (window.height - settings.bottom(), settings.left()),
-            (window.height - trash.bottom(), window.width - trash.right()),
-        ] {
-            assert!(
-                (bottom - side).abs() < px(0.5),
-                "{bottom:?} below, {side:?} beside"
-            );
-            assert!(
-                side < px(macos::WINDOW_CORNER),
-                "within the window's corner"
-            );
-        }
-    }
-
-    #[gpui_kit::test]
-    fn the_trash_button_is_at_the_other_end_of_the_strip_from_copy(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "keep me");
-        let copy = cx.debug_bounds("copy-as").unwrap();
-        let trash = cx.debug_bounds("move-to-trash").unwrap();
-        let strip = trash.right() - copy.left();
-        assert!(
-            trash.left() - copy.right() > strip / 2.,
-            "{copy:?} and {trash:?} are too close"
-        );
-
-        click("move-to-trash", cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(trashed_texts(dir.path()), ["keep me"]);
-    }
-
-    #[gpui_kit::test]
-    fn trashing_text_typed_moments_ago_loses_nothing(cx: &mut TestAppContext) {
-        let (dir, _view, cx) = open(cx);
-        cx.simulate_input("not saved yet");
-        keys(cx, "ctrl-shift-backspace");
-        assert_eq!(trashed_texts(dir.path()), ["not saved yet"]);
-    }
-
-    #[gpui_kit::test]
-    fn trashing_a_blank_note_does_nothing(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        keys(cx, "ctrl-shift-backspace");
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert!(trashed_texts(dir.path()).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn the_trash_is_read_only_and_escape_leaves_it(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "gone");
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        cx.simulate_input("edit attempt");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(editor_text(&view, cx), "gone");
-        assert_eq!(trashed_texts(dir.path()), ["gone"]);
-
-        keys(cx, "escape");
-        assert_eq!(selection(&view, cx), Selection::Blank);
-    }
-
-    #[gpui_kit::test]
-    fn an_empty_trash_has_nothing_to_open(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("still typing");
-        keys(cx, "ctrl-shift-t");
-        assert!(matches!(selection(&view, cx), Selection::Note(_)));
-        assert_eq!(editor_text(&view, cx), "still typing");
-
-        let bounds = cx.debug_bounds("trash-tab").unwrap();
-        cx.simulate_click(bounds.center(), Modifiers::default());
-        cx.run_until_parked();
-        assert!(!selection(&view, cx).in_trash(), "the tab is disabled");
-
-        draw(cx);
-        cx.simulate_input(", and more");
-        assert_eq!(
-            editor_text(&view, cx),
-            "still typing, and more",
-            "the click didn't take the keyboard away"
-        );
-    }
-
-    fn click(selector: &'static str, cx: &mut VisualTestContext) {
-        let bounds = cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("{selector} isn't drawn"));
-        cx.simulate_click(bounds.center(), Modifiers::default());
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    #[gpui_kit::test]
-    fn the_tabs_switch_between_the_notes_and_the_trash(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        type_and_save(cx, "binned");
-        keys(cx, "ctrl-shift-backspace");
-
-        click("trash-tab", cx);
-        assert!(selection(&view, cx).in_trash());
-        assert_eq!(editor_text(&view, cx), "binned");
-        assert!(cx.debug_bounds("empty-trash").is_some());
-
-        click("notes-tab", cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert!(cx.debug_bounds("empty-trash").is_none());
-    }
-
-    #[gpui_kit::test]
-    fn a_tab_label_is_level_with_the_header_buttons_in_the_middle_of_its_bar(
-        cx: &mut TestAppContext,
-    ) {
-        let (_dir, _view, cx) = open(cx);
-        type_and_save(cx, "keep me");
-        let tab = cx.debug_bounds("notes-tab").unwrap();
-        let label = cx.debug_bounds("notes-tab-label").unwrap();
-        let button = cx.debug_bounds("new-note").unwrap();
-        assert!(
-            (label.center().y - button.center().y).abs() < px(0.5),
-            "{label:?} isn't level with {button:?}"
-        );
-
-        let count = cx.debug_bounds("notes-tab-count").unwrap();
-        let underline = cx.debug_bounds("notes-tab-underline").unwrap();
-        assert_eq!(
-            (underline.left(), underline.right(), underline.bottom()),
-            (tab.left(), tab.right(), tab.bottom())
-        );
-        let (before, after) = (
-            label.left() - underline.left(),
-            underline.right() - count.right(),
-        );
-        assert!(
-            before > px(4.),
-            "the bar starts {before:?} before the label"
-        );
-        assert_eq!(before, after, "the bar is as long on both sides");
-
-        if !MAC {
-            let rem = cx.update(|window, _| window.rem_size());
-            let row = cx.debug_bounds("note-row-0").unwrap();
-            assert_eq!(label.left(), row.left() + rems(ROW_PADDING).to_pixels(rem));
-        }
-        assert!(cx.debug_bounds("trash-tab-underline").is_none());
-    }
-
-    #[gpui_kit::test]
-    fn the_notes_tab_goes_back_to_the_note_shown_before_the_trash(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.md"), "was reading this").unwrap();
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        fs::write(dir.path().join(".trash/b.md"), "binned").unwrap();
-        let (_dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
-
-        click("trash-tab", cx);
-        assert_eq!(selection(&view, cx), Selection::Trashed("b.md".into()));
-        click("notes-tab", cx);
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
-
-        keys(cx, "ctrl-shift-t");
-        assert!(selection(&view, cx).in_trash());
-        keys(cx, "escape");
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
-    }
-
-    #[gpui_kit::test]
-    fn typed_text_is_saved_on_the_way_to_the_trash_and_found_on_the_way_back(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        fs::write(dir.path().join(".trash/b.md"), "binned").unwrap();
-        let (dir, view, cx) = open_with(cx, dir);
-        cx.simulate_input("not saved yet");
-
-        click("trash-tab", cx);
-        assert_eq!(note_texts(dir.path()), ["not saved yet"]);
-        click("notes-tab", cx);
-        assert_eq!(editor_text(&view, cx), "not saved yet");
-    }
-
-    #[gpui_kit::test]
-    fn a_note_removed_while_in_the_trash_means_a_blank_note_on_the_way_back(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.md"), "soon gone").unwrap();
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        fs::write(dir.path().join(".trash/b.md"), "binned").unwrap();
-        let (dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        click("trash-tab", cx);
-
-        fs::remove_file(dir.path().join("a.md")).unwrap();
-        refocus(cx);
-        click("notes-tab", cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-    }
-
-    #[gpui_kit::test]
-    fn the_new_note_button_also_works_from_the_trash(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        type_and_save(cx, "binned");
-        keys(cx, "ctrl-shift-backspace");
-        click("trash-tab", cx);
-        click("new-note", cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-    }
-
-    #[gpui_kit::test]
-    fn deleting_the_last_trashed_note_returns_to_the_note_before(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.md"), "was reading this").unwrap();
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        fs::write(dir.path().join(".trash/b.md"), "binned").unwrap();
-        let (_dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        click("trash-tab", cx);
-        click("empty-trash", cx);
-        click("confirm", cx);
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
-    }
-
-    #[gpui_kit::test]
-    fn a_trash_emptied_elsewhere_returns_to_the_notes(cx: &mut TestAppContext) {
-        let (dir, view, cx, id) = with_one_trashed_note(cx);
-        fs::remove_file(dir.path().join(".trash").join(id)).unwrap();
-        refocus(cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-    }
-
-    fn with_one_trashed_note(
-        cx: &mut TestAppContext,
-    ) -> (
-        tempfile::TempDir,
-        Entity<Brouyon>,
-        &mut VisualTestContext,
-        NoteId,
-    ) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "trashed");
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        let Selection::Trashed(id) = selection(&view, cx) else {
-            panic!("expected a trashed note");
-        };
-        (dir, view, cx, id)
-    }
-
-    fn question_is_open(cx: &mut VisualTestContext) -> bool {
-        cx.debug_bounds("confirm").is_some()
-    }
-
-    #[gpui_kit::test]
-    fn deleting_forever_asks_first_and_cancel_keeps_the_note(cx: &mut TestAppContext) {
-        let (dir, view, cx, _) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        assert!(question_is_open(cx));
-
-        keys(cx, "escape");
-        assert!(!question_is_open(cx));
-        assert!(selection(&view, cx).in_trash());
-
-        click("delete-forever", cx);
-        click("cancel", cx);
-        assert!(!question_is_open(cx));
-        assert!(selection(&view, cx).in_trash());
-        assert_eq!(trashed_texts(dir.path()), ["trashed"]);
-    }
-
-    #[gpui_kit::test]
-    fn app_shortcuts_are_ignored_while_a_question_is_open(cx: &mut TestAppContext) {
-        let (dir, view, cx, _) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        keys(cx, "ctrl-n");
-        keys(cx, "ctrl-shift-t");
-        assert!(selection(&view, cx).in_trash());
-        assert!(question_is_open(cx));
-        assert_eq!(trashed_texts(dir.path()), ["trashed"]);
-    }
-
-    #[gpui_kit::test]
-    fn confirming_delete_forever_removes_the_file(cx: &mut TestAppContext) {
-        let (dir, view, cx, _) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        click("confirm", cx);
-        assert!(trashed_texts(dir.path()).is_empty());
-        assert_eq!(selection(&view, cx), Selection::Blank, "back on the notes");
-    }
-
-    #[gpui_kit::test]
-    fn empty_trash_removes_only_trashed_notes(cx: &mut TestAppContext) {
-        let (dir, _view, cx) = open(cx);
-        type_and_save(cx, "kept");
-        keys(cx, "ctrl-n");
-        type_and_save(cx, "binned");
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        click("empty-trash", cx);
-        click("confirm", cx);
-        assert!(trashed_texts(dir.path()).is_empty());
-        assert_eq!(note_texts(dir.path()), ["kept"]);
-    }
-
-    #[gpui_kit::test]
-    fn the_idle_move_waits_for_an_open_question(cx: &mut TestAppContext) {
-        let (_dir, view, cx, _) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        wait(cx, IDLE * 2);
-        assert!(selection(&view, cx).in_trash());
-        assert!(question_is_open(cx));
-    }
-
-    fn shortcuts_open(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> bool {
-        cx.update(|_, cx| view.read(cx).shortcuts_open)
-    }
-
-    #[gpui_kit::test]
-    fn both_keys_open_the_shortcuts_and_they_close_again(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        for key in ["f1", "ctrl-/"] {
-            keys(cx, key);
-            assert!(shortcuts_open(&view, cx), "{key} opens them");
-            keys(cx, key);
-            assert!(!shortcuts_open(&view, cx), "{key} closes them");
-        }
-
-        keys(cx, "f1");
-        keys(cx, "escape");
-        assert!(!shortcuts_open(&view, cx), "so does Esc");
-        cx.update(|window, cx| {
-            let focus = view.read(cx).editor.read(cx).focus_handle(cx);
-            assert!(focus.is_focused(window), "ready to type again");
+        let (mut rt, _) = headless(dir.path());
+        let mut t = 0.02;
+        type_text(&mut rt, "- milk", &mut t);
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
         });
-    }
+        rt.frame(t);
+        assert_eq!(rt.state.editor_text(), "- milk\n- ");
 
-    #[gpui_kit::test]
-    fn a_question_mark_goes_in_the_note(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("?");
-        assert_eq!(editor_text(&view, cx), "?");
-        assert!(!shortcuts_open(&view, cx));
-    }
-
-    #[gpui_kit::test]
-    fn the_shortcuts_hold_the_keyboard_and_the_idle_move(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "open note");
-        keys(cx, "f1");
-
-        keys(cx, "ctrl-n");
-        keys(cx, "ctrl-shift-backspace");
-        assert!(matches!(selection(&view, cx), Selection::Note(_)));
-        assert_eq!(note_texts(dir.path()), ["open note"]);
-
-        wait(cx, IDLE * 2);
-        assert!(matches!(selection(&view, cx), Selection::Note(_)));
-        assert!(shortcuts_open(&view, cx));
-
-        keys(cx, "escape");
-        wait(cx, IDLE);
-        assert_eq!(selection(&view, cx), Selection::Blank, "the timer goes on");
-    }
-
-    #[gpui_kit::test]
-    fn the_shortcuts_key_leaves_an_open_question_alone(cx: &mut TestAppContext) {
-        let (_dir, view, cx, _) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        keys(cx, "f1");
-        assert!(!shortcuts_open(&view, cx));
-        assert!(question_is_open(cx));
-    }
-
-    #[gpui_kit::test]
-    fn both_redo_keys_bring_back_what_undo_took(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("words");
-        let redo_keys: &[&str] = if MAC {
-            &["ctrl-shift-z"]
-        } else {
-            &["ctrl-shift-z", "ctrl-y"]
-        };
-        for &redo in redo_keys {
-            keys(cx, "ctrl-z");
-            assert_eq!(editor_text(&view, cx), "", "before {redo}");
-            keys(cx, redo);
-            assert_eq!(editor_text(&view, cx), "words", "{redo}");
-        }
-    }
-
-    #[gpui_kit::test]
-    fn enter_starts_the_next_item_of_a_list(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        cx.simulate_input("- milk");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "- milk\n- ");
-        cx.simulate_input("eggs");
-        assert_eq!(editor_text(&view, cx), "- milk\n- eggs");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(
-            note_texts(dir.path()),
-            ["- milk\n- eggs"],
-            "saved like anything typed"
-        );
-    }
-
-    #[gpui_kit::test]
-    fn an_empty_nested_item_goes_back_a_level_then_ends_the_list(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("- a");
-        keys(cx, "shift-enter");
-        cx.simulate_input("  - b");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "- a\n  - b\n  - ");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "- a\n  - b\n- ");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "- a\n  - b\n");
-
-        keys(cx, "up up end enter");
-        cx.simulate_input("c");
-        assert_eq!(editor_text(&view, cx), "- a\n- c\n  - b\n");
-    }
-
-    #[gpui_kit::test]
-    fn numbers_and_tasks_carry_on_and_an_empty_item_ends_the_list(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("1. first");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "1. first\n2. ");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "1. first\n", "the list ended");
-
-        cx.simulate_input("- [x] done");
-        keys(cx, "enter");
-        cx.simulate_input("next");
-        assert_eq!(editor_text(&view, cx), "1. first\n- [x] done\n- [ ] next");
-    }
-
-    #[gpui_kit::test]
-    fn shift_enter_and_plain_text_get_a_plain_new_line(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("- milk");
-        keys(cx, "shift-enter");
-        assert_eq!(editor_text(&view, cx), "- milk\n");
-        cx.simulate_input("words");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "- milk\nwords\n");
-    }
-
-    #[gpui_kit::test]
-    fn undo_takes_back_the_marker_and_then_the_line(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("- milk");
-        keys(cx, "enter");
-        keys(cx, "ctrl-z");
-        assert_eq!(editor_text(&view, cx), "- milk\n");
-        keys(cx, "ctrl-z");
-        assert_eq!(editor_text(&view, cx), "- milk");
-    }
-
-    #[gpui_kit::test]
-    fn ctrl_enter_ticks_a_task_where_the_cursor_is_and_saves_it(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        cx.simulate_input("- [ ] call the plumber");
-        keys(cx, "ctrl-enter");
-        assert_eq!(editor_text(&view, cx), "- [x] call the plumber");
-        cx.simulate_input("!");
-        assert_eq!(
-            editor_text(&view, cx),
-            "- [x] call the plumber!",
-            "the cursor stayed where it was"
-        );
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["- [x] call the plumber!"]);
-
-        keys(cx, "ctrl-enter");
-        assert_eq!(editor_text(&view, cx), "- [ ] call the plumber!");
-        keys(cx, "enter");
-        cx.simulate_input("buy milk");
-        keys(cx, "up ctrl-enter");
-        assert_eq!(
-            editor_text(&view, cx),
-            "- [x] call the plumber!\n- [ ] buy milk"
-        );
-    }
-
-    #[gpui_kit::test]
-    fn ctrl_enter_makes_a_plain_line_a_task(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.simulate_input("call the plumber");
-        keys(cx, "ctrl-enter");
-        assert_eq!(editor_text(&view, cx), "- [ ] call the plumber");
-    }
-
-    #[gpui_kit::test]
-    fn a_trashed_note_is_not_ticked(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "- [ ] gone");
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        keys(cx, "ctrl-enter");
-        keys(cx, "enter");
-        assert_eq!(editor_text(&view, cx), "- [ ] gone");
-        assert_eq!(trashed_texts(dir.path()), ["- [ ] gone"]);
-    }
-
-    fn open_with_notes_to_find(
-        cx: &mut TestAppContext,
-    ) -> (tempfile::TempDir, Entity<Brouyon>, &mut VisualTestContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        for (name, secs, text) in [
-            ("a.md", 400, "# Plumber\n\nCall about the kitchen Tap"),
-            ("b.md", 300, "Groceries\n- milk\n- tap water"),
-            ("c.md", 200, "Book list\nfrom the club"),
-            (".trash/d.md", 100, "Old plumber quote"),
-            (".trash/e.md", 50, "Old shopping list"),
-        ] {
-            let path = dir.path().join(name);
-            fs::write(&path, text).unwrap();
-            File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
-                .unwrap();
-        }
-        open_with(cx, dir)
-    }
-
-    fn listed(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> Vec<String> {
-        cx.update(|_, cx| {
-            let this = view.read(cx);
-            let title = |notes: &[Note], id: &NoteId| {
-                let note = notes.iter().find(|note| note.id == *id).unwrap();
-                note.title.clone()
-            };
-            this.rows(cx)
-                .iter()
-                .map(|row| match row {
-                    Selection::Blank => "New note".to_string(),
-                    Selection::Note(id) => title(&this.notes, id),
-                    Selection::Trashed(id) => title(&this.trash, id),
-                })
-                .collect()
-        })
-    }
-
-    fn filter_is_open(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> bool {
-        cx.update(|_, cx| view.read(cx).filter_open) && cx.debug_bounds("note-filter").is_some()
-    }
-
-    fn editor_is_focused(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> bool {
-        cx.update(|window, cx| view.read(cx).editor.focus_handle(cx).is_focused(window))
-    }
-
-    fn find(cx: &mut VisualTestContext, words: &str) {
-        keys(cx, "ctrl-f");
-        cx.simulate_input(words);
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    #[gpui_kit::test]
-    fn leaving_find_shows_the_note_gone_back_to(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        fs::write(dir.path().join(".trash/z.md"), "trashed").unwrap();
-        for n in 0..60 {
-            fs::write(dir.path().join(format!("{n:02}.md")), format!("note {n}")).unwrap();
-        }
-        let (_dir, _view, cx) = open_with(cx, dir);
-        assert!(cx.debug_bounds("note-row-59").is_none());
-        keys(cx, &["alt-down"; 60].join(" "));
-        keys(cx, "ctrl-shift-t");
-        find(cx, "trashed");
-        keys(cx, "ctrl-shift-t");
-        draw(cx);
-        let last = cx.debug_bounds("note-row-59");
-        assert!(last.is_some(), "the note gone back to is out of sight");
-    }
-
-    #[gpui_kit::test]
-    fn finding_follows_what_an_input_method_composes(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        keys(cx, "ctrl-f");
-        cx.update(|window, cx| {
-            let filter = view.read(cx).filter.clone();
-            filter.update(cx, |state, cx| {
-                state.replace_and_mark_text_in_range(None, "tap", None, window, cx);
-                state.unmark_text(window, cx);
-            });
+        type_text(&mut rt, "bread", &mut t);
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: cmd_mods(false),
         });
-        cx.run_until_parked();
-        draw(cx);
-        assert_eq!(listed(&view, cx), ["Plumber", "Groceries"]);
-        keys(cx, "enter");
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
+        rt.frame(t);
+        assert_eq!(rt.state.editor_text(), "- milk\n- [ ] bread");
+
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: cmd_mods(false),
+        });
+        rt.frame(t);
+        assert_eq!(rt.state.editor_text(), "- milk\n- [x] bread");
+
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(t);
+        assert_eq!(rt.state.editor_text(), "- milk\n- [x] bread\n");
     }
 
-    #[gpui_kit::test]
-    fn finding_narrows_the_list_to_notes_holding_every_word(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        assert_eq!(
-            listed(&view, cx),
-            ["New note", "Plumber", "Groceries", "Book list"]
-        );
-        assert!(!filter_is_open(&view, cx));
+    #[test]
+    fn copy_as_markdown_and_copy_as_text_write_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, board) = headless(dir.path());
+        let mut t = 0.02;
+        type_text(&mut rt, "# Heading\n\nSome **bold** text", &mut t);
+        t += 0.5;
+        rt.frame(t);
 
-        find(cx, "tap");
-        assert!(filter_is_open(&view, cx));
-        assert_eq!(listed(&view, cx), ["Plumber", "Groceries"], "any case");
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: cmd_mods(true),
+        });
+        rt.frame(t);
         assert_eq!(
-            editor_text(&view, cx),
+            board.text().as_deref().map(String::as_str),
+            Some("# Heading\n\nSome **bold** text")
+        );
+
+        let (x, y) = rt.find("copy-as").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        t += 0.02;
+        rt.frame(t);
+        let (x, y) = rt.find("copy-format-text").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        t += 0.02;
+        rt.frame(t);
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some("Heading\n\nSome bold text")
+        );
+        assert_eq!(rt.state.config().copy_as, CopyFormat::Text);
+    }
+
+    #[test]
+    fn find_filters_notes_and_enter_opens_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+        store.create("# Alpha\napple pie").unwrap();
+        store.create("# Beta\nbanana bread").unwrap();
+        let (mut rt, _) = headless(dir.path());
+
+        let mut t = 0.02;
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(t);
+        assert!(rt.state.filter_open);
+        type_text(&mut rt, "banana", &mut t);
+        assert_eq!(rt.state.rows().len(), 1);
+
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(t);
+        assert_eq!(rt.state.editor_text(), "# Beta\nbanana bread");
+
+        t += 0.01;
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(t);
+        assert!(!rt.state.filter_open);
+    }
+
+    #[test]
+    fn trash_restore_and_delete_forever_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+        let id = store.create("# Throwaway\nbody").unwrap();
+        let (mut rt, _) = headless(dir.path());
+
+        rt.update(move |s, tx| s.select(Selection::Note(id), tx));
+        rt.frame(0.05);
+
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: cmd_mods(true),
+        });
+        rt.frame(0.10);
+        assert!(rt.state.is_blank());
+        assert_eq!(rt.state.trash.len(), 1);
+
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: cmd_mods(true),
+        });
+        rt.frame(0.15);
+        assert!(rt.state.selection.in_trash());
+
+        let (x, y) = rt.find("restore").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.20);
+        assert!(!rt.state.selection.in_trash());
+        assert_eq!(rt.state.notes.len(), 1);
+        assert_eq!(rt.state.trash.len(), 0);
+
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: cmd_mods(true),
+        });
+        rt.frame(0.25);
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: cmd_mods(true),
+        });
+        rt.frame(0.30);
+        let (x, y) = rt.find("delete-forever").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.35);
+        assert!(rt.state.confirm.is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.40);
+        assert!(rt.state.confirm.is_none());
+        assert!(rt.state.trash.is_empty());
+        assert!(rt.state.is_blank());
+    }
+
+    #[test]
+    fn external_change_keeps_both_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+        let id = store.create("original").unwrap();
+        let (mut rt, _) = headless(dir.path());
+
+        let id_clone = id.clone();
+        rt.update(move |s, tx| s.select(Selection::Note(id_clone), tx));
+        rt.frame(0.05);
+
+        fs::write(dir.path().join(&id), "from another device").unwrap();
+
+        let mut t = 0.10;
+        type_text(&mut rt, " + mine", &mut t);
+        t += 0.5;
+        rt.frame(t);
+
+        assert_eq!(rt.state.notes.len(), 2);
+        assert_eq!(
+            rt.state.notice.as_deref(),
+            Some("Changed elsewhere. Your version is a new note.")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&id)).unwrap(),
+            "from another device"
+        );
+    }
+
+    #[test]
+    fn idle_timer_resets_to_blank_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, _) = headless(dir.path());
+        let mut t = 0.02;
+        type_text(&mut rt, "Quick thought", &mut t);
+        t += 0.5;
+        rt.frame(t);
+        assert!(!rt.state.is_blank());
+
+        t += 305.0;
+        rt.frame(t);
+        assert!(rt.state.is_blank());
+        assert_eq!(rt.state.editor_text(), "");
+        assert_eq!(rt.state.note_titles(), vec!["Quick thought"]);
+    }
+
+    #[test]
+    fn background_save_failure_never_lets_first_close_drop_unsaved_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes_dir = dir.path().join("notes");
+        let (mut rt, _) = headless(&notes_dir);
+
+        let mut t = 0.02;
+        type_text(&mut rt, "Important unsaved text", &mut t);
+        fs::remove_dir_all(&notes_dir).unwrap();
+
+        t += 0.5;
+        rt.frame(t);
+        assert!(rt.state.problem.is_some());
+
+        let mut first_close = CloseResponse::Close;
+        rt.update(|s, tx| {
+            first_close = s.on_close_request(tx);
+        });
+        assert_eq!(
+            first_close,
+            CloseResponse::Defer,
+            "first explicit close must defer even after background autosave failed"
+        );
+
+        type_text(&mut rt, " + more", &mut t);
+        let mut close_after_new_edit = CloseResponse::Close;
+        rt.update(|s, tx| {
+            close_after_new_edit = s.on_close_request(tx);
+        });
+        assert_eq!(
+            close_after_new_edit,
+            CloseResponse::Defer,
+            "typing new edits after leave refusal must require a fresh leave warning"
+        );
+
+        let mut close_after_unnotified_edit = CloseResponse::Close;
+        rt.update(|s, tx| {
+            s.editor.insert(" + IME");
+            close_after_unnotified_edit = s.on_close_request(tx);
+        });
+        assert_eq!(
+            close_after_unnotified_edit,
+            CloseResponse::Defer,
+            "an unnotified IME edit after leave refusal must invalidate the prior leave warning"
+        );
+
+        let mut second_close = CloseResponse::Defer;
+        rt.update(|s, tx| {
+            second_close = s.on_close_request(tx);
+        });
+        assert_eq!(
+            second_close,
+            CloseResponse::Close,
+            "second consecutive close without new edits leaves as requested"
+        );
+    }
+
+    #[test]
+    fn regaining_focus_preserves_unsaved_unnotified_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+        let id = store.create("Original on disk").unwrap();
+        let (mut rt, _) = headless(dir.path());
+
+        let id_clone = id.clone();
+        rt.update(move |s, tx| s.select(Selection::Note(id_clone), tx));
+        rt.frame(0.05);
+
+        fs::write(dir.path().join(&id), "Changed externally").unwrap();
+        rt.update(|s, tx| {
+            s.editor.insert(" + local IME");
+            s.on_focus(true, tx);
+        });
+        rt.frame(0.10);
+
+        assert!(
+            rt.state.editor_text().contains("+ local IME"),
+            "focus sync must detect pending editor text instead of overwriting it"
+        );
+    }
+
+    #[test]
+    fn confirm_dialog_blocks_leaked_keys_and_respects_cancel_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+        let id = store.create("Keep me").unwrap();
+        store.trash(&id).unwrap();
+        let (mut rt, _) = headless(dir.path());
+
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: cmd_mods(true),
+        });
+        rt.frame(0.10);
+        let (x, y) = rt.find("delete-forever").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.15);
+        assert!(rt.state.confirm.is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.20);
+        assert_eq!(rt.state.editor_text(), "Keep me");
+
+        rt.update(|_, tx| tx.focus("cancel", true));
+        rt.frame(0.25);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.30);
+
+        assert!(rt.state.confirm.is_none());
+        assert_eq!(
+            rt.state.trash.len(),
+            1,
+            "pressing Enter while Cancel is focused must cancel, not permanently delete"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Command('n'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(0.35);
+        rt.key(KeyEvent {
+            key: Key::Function(1),
+            mods: Mods::default(),
+        });
+        rt.frame(0.40);
+        assert!(rt.state.shortcuts_open);
+        rt.key(KeyEvent {
+            key: Key::Text("leaked".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.45);
+        assert_eq!(
+            rt.state.editor_text(),
             "",
-            "typed in the field, not the note"
+            "typing while shortcuts modal is open must not leak into the editor"
         );
-
-        cx.simulate_input(" KITCHEN");
-        cx.run_until_parked();
-        assert_eq!(listed(&view, cx), ["Plumber"], "every word");
-
-        cx.simulate_input(" nowhere");
-        cx.run_until_parked();
-        draw(cx);
-        assert!(listed(&view, cx).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn enter_opens_the_first_note_found_and_escape_lists_them_all_again(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "water");
-        keys(cx, "enter");
-        assert_eq!(selection(&view, cx), Selection::Note("b.md".into()));
-        assert!(editor_is_focused(&view, cx), "ready to edit it");
-        assert_eq!(listed(&view, cx), ["Groceries"], "still narrowed down");
-
-        keys(cx, "escape");
-        assert!(!filter_is_open(&view, cx));
-        assert_eq!(listed(&view, cx), ["Plumber", "Groceries", "Book list"]);
-        assert_eq!(selection(&view, cx), Selection::Note("b.md".into()));
-        assert!(editor_is_focused(&view, cx));
-        assert_eq!(note_texts(dir.path()).len(), 3, "nothing was written");
-    }
-
-    #[gpui_kit::test]
-    fn escape_in_the_field_stops_finding_and_goes_back_to_the_note(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "tap");
-        keys(cx, "escape");
-        assert!(!filter_is_open(&view, cx));
-        assert_eq!(
-            listed(&view, cx),
-            ["New note", "Plumber", "Groceries", "Book list"]
-        );
-        cx.simulate_input("typed in the note");
-        assert_eq!(editor_text(&view, cx), "typed in the note");
-
-        keys(cx, "ctrl-f");
-        assert_eq!(listed(&view, cx).len(), 4);
-    }
-
-    #[gpui_kit::test]
-    fn the_arrows_walk_through_what_was_found(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "tap");
-        keys(cx, "alt-down");
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
-        keys(cx, "alt-down");
-        assert_eq!(selection(&view, cx), Selection::Note("b.md".into()));
-        keys(cx, "alt-down");
-        assert_eq!(
-            selection(&view, cx),
-            Selection::Note("b.md".into()),
-            "the last one found"
-        );
-        keys(cx, "alt-up");
-        assert_eq!(selection(&view, cx), Selection::Note("a.md".into()));
-    }
-
-    #[gpui_kit::test]
-    fn the_key_again_selects_the_words_to_type_over(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "tap");
-        keys(cx, "enter");
-        find(cx, "club");
-        assert_eq!(listed(&view, cx), ["Book list"]);
-    }
-
-    #[gpui_kit::test]
-    fn the_button_opens_the_field_too(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        click("find-note", cx);
-        assert!(filter_is_open(&view, cx));
-        cx.simulate_input("club");
-        cx.run_until_parked();
-        assert_eq!(listed(&view, cx), ["Book list"]);
-    }
-
-    #[gpui_kit::test]
-    fn a_new_note_lists_everything_again(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "tap");
-        keys(cx, "enter");
-        keys(cx, "ctrl-n");
-        assert!(!filter_is_open(&view, cx));
-        assert_eq!(listed(&view, cx).len(), 4);
-
-        find(cx, "tap");
-        click_editor(cx);
-        type_and_save(cx, "A new thought");
-        assert!(!filter_is_open(&view, cx));
-        assert_eq!(
-            listed(&view, cx),
-            ["A new thought", "Plumber", "Groceries", "Book list"]
-        );
-    }
-
-    fn click_editor(cx: &mut VisualTestContext) {
-        cx.simulate_click(point(px(700.), px(300.)), Modifiers::default());
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    #[gpui_kit::test]
-    fn the_idle_move_stops_finding_too(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "tap");
-        wait(cx, IDLE);
-        assert!(!filter_is_open(&view, cx));
-        assert!(editor_is_focused(&view, cx));
-
-        find(cx, "tap");
-        keys(cx, "enter");
-        wait(cx, IDLE);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert!(!filter_is_open(&view, cx));
-    }
-
-    #[gpui_kit::test]
-    fn each_tab_is_looked_through_on_its_own(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_with_notes_to_find(cx);
-        find(cx, "plumber");
-        assert_eq!(listed(&view, cx), ["Plumber"]);
-
-        click("trash-tab", cx);
-        assert!(!filter_is_open(&view, cx), "the words were for the notes");
-        assert_eq!(
-            listed(&view, cx),
-            ["Old plumber quote", "Old shopping list"]
-        );
-
-        find(cx, "shopping");
-        assert_eq!(listed(&view, cx), ["Old shopping list"]);
-        keys(cx, "enter");
-        assert_eq!(selection(&view, cx), Selection::Trashed("e.md".into()));
-
-        keys(cx, "escape");
-        assert!(
-            selection(&view, cx).in_trash(),
-            "the first Esc stops finding"
-        );
-        assert_eq!(listed(&view, cx).len(), 2);
-        keys(cx, "escape");
-        assert!(
-            !selection(&view, cx).in_trash(),
-            "the second leaves the Trash"
-        );
-    }
-
-    #[gpui_kit::test]
-    fn deleting_the_last_note_found_in_the_trash_lists_the_rest_of_it(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open_with_notes_to_find(cx);
-        click("trash-tab", cx);
-        find(cx, "shopping");
-        keys(cx, "enter");
-        click("delete-forever", cx);
-        click("confirm", cx);
-
-        assert_eq!(trashed_texts(dir.path()), ["Old plumber quote"]);
-        assert_eq!(selection(&view, cx), Selection::Trashed("d.md".into()));
-        assert!(!filter_is_open(&view, cx));
-    }
-
-    #[gpui_kit::test]
-    fn a_found_note_shows_the_line_it_was_found_on(cx: &mut TestAppContext) {
-        let (_dir, _view, cx) = open_with_notes_to_find(cx);
-        assert!(cx.debug_bounds("note-row-2-milk").is_some());
-        find(cx, "water");
-        assert!(cx.debug_bounds("note-row-0-tap water").is_some());
-    }
-
-    #[gpui_kit::test]
-    fn finding_waits_for_an_open_question(cx: &mut TestAppContext) {
-        let (_dir, view, cx, _) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        keys(cx, "ctrl-f");
-        assert!(!filter_is_open(&view, cx));
-    }
-
-    const MARKED_UP: &str = "# Title\n\nSome **bold** words\n";
-    const NOT_MARKED_UP: &str = "Title\n\nSome bold words\n";
-
-    fn open_marked_up(
-        cx: &mut TestAppContext,
-    ) -> (tempfile::TempDir, Entity<Brouyon>, &mut VisualTestContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.md"), MARKED_UP).unwrap();
-        let (dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        (dir, view, cx)
-    }
-
-    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
-        cx.read_from_clipboard().and_then(|item| item.text())
-    }
-
-    fn copy_format(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> CopyFormat {
-        cx.update(|_, cx| view.read(cx).config.copy_as)
-    }
-
-    #[gpui_kit::test]
-    fn the_copy_button_copies_the_note_as_it_is_written(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_marked_up(cx);
-        click("copy-note", cx);
-        assert_eq!(clipboard(cx).as_deref(), Some(MARKED_UP));
-        assert!(editor_is_focused(&view, cx), "typing carries on");
-    }
-
-    #[gpui_kit::test]
-    fn the_menu_copies_as_text_and_the_button_does_the_same_from_then_on(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_marked_up(cx);
-        click("copy-as", cx);
-        click("omarchy-menu-item-1", cx);
-        assert_eq!(clipboard(cx).as_deref(), Some(NOT_MARKED_UP));
-        assert!(cx.debug_bounds("omarchy-menu-content").is_none());
-        assert!(editor_is_focused(&view, cx), "typing carries on");
-        assert_eq!(copy_format(&view, cx), CopyFormat::Text);
-        cx.update(|_, cx| {
-            let saved = view.read(cx).config.saved_text();
-            assert!(saved.contains("copy_as = \"text\""), "{saved}");
-        });
-
-        cx.write_to_clipboard(ClipboardItem::new_string("something else".into()));
-        click("copy-note", cx);
-        assert_eq!(clipboard(cx).as_deref(), Some(NOT_MARKED_UP));
-
-        click("copy-as", cx);
-        click("omarchy-menu-item-0", cx);
-        assert_eq!(clipboard(cx).as_deref(), Some(MARKED_UP));
-        assert_eq!(copy_format(&view, cx), CopyFormat::Markdown);
-    }
-
-    #[gpui_kit::test]
-    fn the_key_copies_text_typed_moments_ago(cx: &mut TestAppContext) {
-        let (dir, _view, cx) = open(cx);
-        cx.simulate_input("*not* saved yet");
-        keys(cx, "ctrl-shift-c");
-        assert_eq!(clipboard(cx).as_deref(), Some("*not* saved yet"));
-        assert!(note_texts(dir.path()).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn a_blank_note_has_nothing_to_copy(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string("kept".into()));
-        assert!(cx.debug_bounds("copy-note").is_none());
-        cx.simulate_input("  ");
-        keys(cx, "ctrl-shift-c");
-        assert_eq!(clipboard(cx).as_deref(), Some("kept"));
-        cx.update(|_, cx| assert_eq!(view.read(cx).copied, None));
-    }
-
-    #[gpui_kit::test]
-    fn a_narrow_window_has_the_copy_buttons_except_in_the_trash(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_marked_up(cx);
-        cx.simulate_resize(size(px(480.), px(420.)));
-        draw(cx);
-        let window = cx.update(|window, _| window.viewport_size().width);
-        let fits = |selector, cx: &mut VisualTestContext| {
-            cx.debug_bounds(selector)
-                .is_some_and(|bounds| bounds.right() <= window)
-        };
-        assert!(fits("copy-note", cx) && fits("copy-as", cx));
-        assert!(fits("move-to-trash", cx) && fits("settings", cx));
-
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        assert!(selection(&view, cx).in_trash());
-        assert!(cx.debug_bounds("copy-note").is_none());
-        assert!(cx.debug_bounds("copy-as").is_none());
-        assert!(fits("settings", cx));
-        keys(cx, "ctrl-shift-c");
-        assert_eq!(clipboard(cx).as_deref(), Some(MARKED_UP));
-    }
-
-    #[gpui_kit::test]
-    fn a_trashed_note_can_be_copied_and_escape_closes_the_menu_first(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_marked_up(cx);
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        assert!(selection(&view, cx).in_trash());
-
-        click("copy-as", cx);
-        assert!(cx.debug_bounds("omarchy-menu-content").is_some());
-        keys(cx, "escape");
-        assert!(cx.debug_bounds("omarchy-menu-content").is_none());
-        assert!(selection(&view, cx).in_trash(), "still in the Trash");
-        assert_eq!(clipboard(cx), None);
-        assert!(
-            editor_is_focused(&view, cx),
-            "the keyboard is back in the note"
-        );
-
-        click("copy-note", cx);
-        assert_eq!(clipboard(cx).as_deref(), Some(MARKED_UP));
-    }
-
-    #[gpui_kit::test]
-    fn the_menu_closes_when_the_keyboard_goes_elsewhere(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.md"), "first").unwrap();
-        fs::write(dir.path().join("b.md"), "second").unwrap();
-        let (_dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        let menu_is_open =
-            |cx: &mut VisualTestContext| cx.debug_bounds("omarchy-menu-content").is_some();
-
-        click("copy-as", cx);
-        assert!(menu_is_open(cx));
-        keys(cx, "alt-down");
-        assert!(!menu_is_open(cx), "another note");
-        assert!(editor_is_focused(&view, cx));
-
-        click("copy-as", cx);
-        keys(cx, "f1");
-        assert!(!menu_is_open(cx), "the shortcuts");
-        assert!(shortcuts_open(&view, cx));
-        keys(cx, "f1");
-
-        click("copy-as", cx);
-        click_editor(cx);
-        assert!(!menu_is_open(cx), "a click outside it");
-        assert!(editor_is_focused(&view, cx));
-        assert_eq!(clipboard(cx), None);
-    }
-
-    #[gpui_kit::test]
-    fn the_copy_menu_does_not_come_back_open(cx: &mut TestAppContext) {
-        let (_dir, _view, cx) = open_marked_up(cx);
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        click("copy-as", cx);
-        let menu_is_open =
-            |cx: &mut VisualTestContext| cx.debug_bounds("omarchy-menu-content").is_some();
-        assert!(menu_is_open(cx));
-        for (width, height) in [(480., 420.), (1060., 760.)] {
-            cx.simulate_resize(size(px(width), px(height)));
-            draw(cx);
-            draw(cx);
-            assert!(!menu_is_open(cx), "{width} px wide");
-        }
-    }
-
-    #[gpui_kit::test]
-    fn the_strip_counts_the_words_as_they_are_typed(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_marked_up(cx);
-        let words = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).words);
-        let shown = |cx: &mut VisualTestContext| {
-            draw(cx);
-            cx.debug_bounds("word-count").is_some()
-        };
-        assert_eq!(words(cx), 4, "without the # and the **");
-        assert!(shown(cx));
-
-        keys(cx, "ctrl-n");
-        assert_eq!(words(cx), 0);
-        assert!(!shown(cx), "a blank note has none to count");
-        cx.simulate_input("- [ ] three more words");
-        assert_eq!(words(cx), 3, "before it is saved");
-        compose(&view, cx, " and one");
-        assert_eq!(words(cx), 5, "before it is settled on");
-        compose(&view, cx, "");
-        assert_eq!(words(cx), 3);
-        assert!(shown(cx));
-        let count = cx.debug_bounds("word-count").unwrap();
-        let window = cx.update(|window, _| window.viewport_size().width);
-        assert!(count.right() < window - px(8.), "off the edge: {count:?}");
-        keys(cx, "ctrl-z");
-        assert_eq!(words(cx), 0);
-
-        keys(cx, "alt-down");
-        assert_eq!(words(cx), 4);
-        cx.simulate_resize(size(px(480.), px(420.)));
-        assert!(!shown(cx), "no room in a narrow window");
-    }
-
-    #[gpui_kit::test]
-    fn the_strip_says_what_was_copied_for_a_moment(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open_marked_up(cx);
-        let copied = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).copied);
-        keys(cx, "ctrl-shift-c");
-        assert_eq!(copied(cx), Some(CopyFormat::Markdown));
-        wait(cx, COPIED_NOTICE / 2);
-        keys(cx, "ctrl-shift-c");
-        wait(cx, COPIED_NOTICE / 2);
-        assert_eq!(
-            copied(cx),
-            Some(CopyFormat::Markdown),
-            "counted from the last copy"
-        );
-        wait(cx, COPIED_NOTICE / 2);
-        assert_eq!(copied(cx), None);
-
-        keys(cx, "ctrl-shift-c");
-        keys(cx, "ctrl-n");
-        assert_eq!(copied(cx), None, "another note wasn't copied");
-    }
-
-    #[gpui_kit::test]
-    fn copying_waits_for_an_open_question(cx: &mut TestAppContext) {
-        let (_dir, _view, cx) = open_marked_up(cx);
-        keys(cx, "ctrl-shift-backspace");
-        keys(cx, "ctrl-shift-t");
-        click("empty-trash", cx);
-        keys(cx, "ctrl-shift-c");
-        assert_eq!(clipboard(cx), None);
-
-        click("cancel", cx);
-        keys(cx, "ctrl-shift-c");
-        assert_eq!(clipboard(cx).as_deref(), Some(MARKED_UP));
-    }
-
-    fn set_desktop(cx: &mut VisualTestContext, change: impl FnOnce(&mut Desktop)) {
-        cx.update(|_, cx| change(cx.global_mut::<Desktop>()));
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    #[gpui_kit::test]
-    fn only_the_sidebar_shows_through_on_a_mac(cx: &mut TestAppContext) {
-        if !MAC {
-            return;
-        }
-        let (_dir, _view, cx) = open(cx);
-        cx.update(|window, cx| {
-            let root = desktop::root_background(window, cx);
-            assert_eq!(root.a, macos::sidebar_opacity(cx.omarchy()));
-            assert!(root.a < 1., "the sidebar shows through");
-            assert_eq!(desktop::content_background(cx).a, 1.);
-            assert_eq!(cx.omarchy().background.a, 1., "dialogs paint this one");
-        });
-    }
-
-    #[gpui_kit::test]
-    fn only_the_root_background_follows_the_transparency_mode(cx: &mut TestAppContext) {
-        if MAC {
-            return;
-        }
-        let (_dir, _view, cx) = open(cx);
-        let alpha = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| desktop::root_background(window, cx).a)
-        };
-        assert_eq!(alpha(cx), 1., "solid until told otherwise");
-
-        set_desktop(cx, |desktop| {
-            desktop.transparency = desktop::Transparency::Glassy;
-        });
-        assert_eq!(alpha(cx), 0.65 * 0.96);
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        assert_eq!(alpha(cx), 0.65 * 0.985, "more solid in front");
-        cx.update(|_, cx| {
-            assert_eq!(cx.omarchy().background.a, 1., "dialogs paint this one");
-        });
-    }
-
-    #[gpui_kit::test]
-    fn a_fixed_theme_stays_when_the_desktop_changes(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        view.update(cx, |this, cx| this.set_theme(ThemeMode::Light, cx));
-        set_desktop(cx, |desktop| {
-            desktop.transparency = desktop::Transparency::Glassy;
-            desktop.font = Some("Another Mono".into());
-        });
-        cx.update(|_, cx| {
-            let theme = cx.omarchy();
-            assert_eq!(theme.name, Theme::flexoki_light().name);
-            assert_eq!(theme.mono_font, "Another Mono", "the font still follows");
-        });
-    }
-
-    #[gpui_kit::test]
-    fn mac_corners_survive_every_theme(cx: &mut TestAppContext) {
-        if !MAC {
-            return;
-        }
-        let (_dir, view, cx) = open(cx);
-        let (small, control) = macos::CORNERS;
-        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Omarchy] {
-            view.update(cx, |this, cx| this.set_theme(mode, cx));
-            cx.update(|_, cx| {
-                let radius = gpui_kit::base::Theme::global(cx).tokens.radius;
-                assert_eq!(radius.sm, px(small), "{mode:?}");
-                assert_eq!(radius.md, px(control), "{mode:?}");
-                assert!(radius.full >= px(9999.), "{mode:?}: switches are capsules");
-            });
-        }
-    }
-
-    #[gpui_kit::test]
-    fn every_theme_takes_the_system_accent_on_a_mac(cx: &mut TestAppContext) {
-        if !MAC {
-            return;
-        }
-        let (_dir, view, cx) = open(cx);
-        let Some(accent) = macos::system_accent() else {
-            return;
-        };
-        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Omarchy] {
-            view.update(cx, |this, cx| this.set_theme(mode, cx));
-            cx.update(|_, cx| assert_eq!(cx.omarchy().accent, accent, "{mode:?}"));
-        }
-    }
-
-    #[gpui_kit::test]
-    fn a_changed_font_survives_every_theme(cx: &mut TestAppContext) {
-        let (_dir, view, cx) = open(cx);
-        set_desktop(cx, |desktop| desktop.font = Some("Another Mono".into()));
-        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Omarchy] {
-            view.update(cx, |this, cx| this.set_theme(mode, cx));
-            cx.run_until_parked();
-            cx.update(|_, cx| {
-                assert_eq!(cx.omarchy().font, "Another Mono", "{mode:?}");
-                assert_eq!(cx.omarchy().mono_font, "Another Mono", "{mode:?}");
-            });
-        }
-    }
-
-    #[gpui_kit::test]
-    fn a_failed_save_keeps_the_text_and_stays_on_the_note(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        fs::remove_dir_all(dir.path()).unwrap();
-
-        cx.simulate_input("precious");
-        wait(cx, SAVE_DELAY);
-        cx.update(|_, cx| assert!(view.read(cx).problem.is_some()));
-
-        keys(cx, "ctrl-n");
-        assert_eq!(editor_text(&view, cx), "precious", "didn't navigate away");
-        wait(cx, IDLE);
-        assert_eq!(editor_text(&view, cx), "precious", "idle didn't either");
-
-        fs::create_dir_all(dir.path().join(".trash")).unwrap();
-        wait(cx, IDLE);
-        assert_eq!(note_texts(dir.path()), ["precious"]);
-        cx.update(|_, cx| assert!(view.read(cx).problem.is_none()));
-    }
-
-    #[gpui_kit::test]
-    fn quitting_shows_a_failed_save_before_it_lets_go(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        fs::remove_dir_all(dir.path()).unwrap();
-        cx.simulate_input("precious");
-        keys(cx, "ctrl-q");
-        cx.update(|_, cx| {
-            let problem = view.read(cx).problem.clone().expect("the save was tried");
-            assert!(problem.contains("Couldn't save"), "{problem}");
-        });
-        assert!(is_said("status-problem", cx));
-    }
-
-    #[gpui_kit::test]
-    fn a_failed_save_that_was_said_lets_a_close_through_whatever_is_typed_since(
-        cx: &mut TestAppContext,
-    ) {
-        let (dir, _view, cx) = open(cx);
-        fs::remove_dir_all(dir.path()).unwrap();
-        cx.simulate_input("precious");
-        assert!(!cx.simulate_close(), "it hasn't been said yet");
-        cx.simulate_input(" and more");
-        assert!(cx.simulate_close());
-    }
-
-    #[gpui_kit::test]
-    fn closing_shows_a_failed_save_even_after_another_problem(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "first");
-        fs::remove_dir_all(dir.path()).unwrap();
-        keys(cx, "ctrl-shift-backspace");
-        cx.update(|_, cx| {
-            let problem = view.read(cx).problem.clone().unwrap();
-            assert!(problem.contains("Couldn't move to Trash"), "{problem}");
-        });
-        assert!(is_said("status-problem", cx));
-
-        cx.simulate_input(" and more");
-        assert!(!cx.simulate_close(), "this failure hasn't been seen yet");
-        draw(cx);
-        assert!(is_said("status-problem", cx));
-        assert!(cx.simulate_close(), "a second attempt closes anyway");
-    }
-
-    #[gpui_kit::test]
-    fn closing_the_window_saves_pending_text(cx: &mut TestAppContext) {
-        let (dir, _view, cx) = open(cx);
-        cx.simulate_input("last words");
-        assert!(note_texts(dir.path()).is_empty());
-        assert!(cx.simulate_close());
-        assert_eq!(note_texts(dir.path()), ["last words"]);
-    }
-
-    #[gpui_kit::test]
-    fn losing_focus_saves_pending_text(cx: &mut TestAppContext) {
-        let (dir, _view, cx) = open(cx);
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        cx.simulate_input("switching away");
-        cx.deactivate_window();
-        assert_eq!(note_texts(dir.path()), ["switching away"]);
-    }
-
-    fn refocus(cx: &mut VisualTestContext) {
-        cx.deactivate_window();
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    #[gpui_kit::test]
-    fn a_note_edited_outside_the_app_reloads_on_focus(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("note.md");
-        fs::write(&path, "original").unwrap();
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .unwrap();
-        let (_dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        assert_eq!(editor_text(&view, cx), "original");
-
-        fs::write(&path, "changed elsewhere").unwrap();
-        refocus(cx);
-        assert_eq!(editor_text(&view, cx), "changed elsewhere");
-        assert_eq!(titles(&view, cx), ["changed elsewhere"]);
-    }
-
-    #[gpui_kit::test]
-    fn a_new_file_appears_and_a_deleted_open_note_goes_blank_on_focus(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        type_and_save(cx, "will vanish");
-        let Selection::Note(id) = selection(&view, cx) else {
-            panic!("expected a saved note");
-        };
-        fs::remove_file(dir.path().join(id)).unwrap();
-        fs::write(dir.path().join("arrived.md"), "arrived").unwrap();
-        refocus(cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(titles(&view, cx), ["arrived"]);
-    }
-
-    fn notice_changes(view: &Entity<Brouyon>, cx: &mut VisualTestContext) {
-        cx.update(|window, cx| {
-            view.update(cx, |this, cx| this.sync_with_disk(window, cx));
-        });
-        cx.run_until_parked();
-        draw(cx);
-    }
-
-    fn saved_note(
-        dir: &Path,
-        view: &Entity<Brouyon>,
-        cx: &mut VisualTestContext,
-        text: &str,
-    ) -> PathBuf {
-        type_and_save(cx, text);
-        let Selection::Note(id) = selection(view, cx) else {
-            panic!("expected a saved note");
-        };
-        dir.join(id)
-    }
-
-    pub(crate) fn is_said(selector: &'static str, cx: &mut VisualTestContext) -> bool {
-        cx.debug_bounds(selector)
-            .is_some_and(|said| said.size.width > px(0.))
-    }
-
-    fn notice(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> Option<SharedString> {
-        let notice = cx.update(|_, cx| view.read(cx).notice.clone());
-        assert_eq!(is_said("status-notice", cx), notice.is_some());
-        notice
-    }
-
-    #[gpui_kit::test]
-    fn delete_forever_leaves_a_note_that_changed_since_it_was_shown(cx: &mut TestAppContext) {
-        let (dir, view, cx, id) = with_one_trashed_note(cx);
-        fs::write(dir.path().join(".trash").join(&id), "rewritten elsewhere").unwrap();
-        notice_changes(&view, cx);
-        let delete = |cx: &mut VisualTestContext| {
-            click("delete-forever", cx);
-            click("confirm", cx);
-        };
-        delete(cx);
-        assert_eq!(trashed_texts(dir.path()), ["rewritten elsewhere"]);
-        assert_eq!(editor_text(&view, cx), "rewritten elsewhere");
-        assert!(notice(&view, cx).unwrap().contains("wasn't deleted"));
-
-        delete(cx);
-        assert!(trashed_texts(dir.path()).is_empty(), "now it was shown");
-    }
-
-    #[gpui_kit::test]
-    fn a_note_that_cannot_be_read_just_now_stays_open(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(editor_text(&view, cx), "mine");
-        fs::write(&path, "readable again").unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(editor_text(&view, cx), "readable again");
-    }
-
-    #[gpui_kit::test]
-    fn a_trash_folder_that_was_replaced_is_still_followed(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (dir, view, cx) = open(cx);
-        view.update_in(cx, |this, window, cx| this.watch_notes(window, cx));
-        let until_trashed = |cx: &mut VisualTestContext, count: usize| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while cx.update(|_, cx| view.read(cx).trash.len()) != count {
-                assert!(std::time::Instant::now() < deadline, "{count} never showed");
-                std::thread::sleep(Duration::from_millis(10));
-                wait(cx, FOLDER_SETTLE);
-            }
-        };
-        let trash = dir.path().join(".trash");
-        fs::remove_dir_all(&trash).unwrap();
-        fs::create_dir(&trash).unwrap();
-        fs::write(trash.join("one.md"), "one").unwrap();
-        until_trashed(cx, 1);
-        fs::write(trash.join("two.md"), "two").unwrap();
-        until_trashed(cx, 2);
-    }
-
-    #[gpui_kit::test]
-    fn composed_text_is_kept_when_its_note_changes_elsewhere(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        compose(&view, cx, " composed");
-        keep_composed(&view, cx);
-        fs::write(&path, "theirs").unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(editor_text(&view, cx), "mine composed");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["mine composed", "theirs"]);
-    }
-
-    fn cursor(view: &Entity<Brouyon>, cx: &mut VisualTestContext) -> usize {
-        cx.update(|_, cx| view.read(cx).editor.read(cx).cursor())
-    }
-
-    #[gpui_kit::test]
-    fn a_note_changed_elsewhere_while_typing_is_kept_beside_the_typed_one(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        cx.simulate_input(" and more");
-        fs::write(&path, "theirs").unwrap();
-
-        notice_changes(&view, cx);
-        assert_eq!(editor_text(&view, cx), "mine and more");
-        assert_eq!(note_texts(dir.path()), ["theirs"]);
-
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["mine and more", "theirs"]);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
-        assert_eq!(titles(&view, cx), ["mine and more", "theirs"]);
-        assert!(notice(&view, cx).unwrap().contains("new note"));
-
-        assert_eq!(editor_text(&view, cx), "mine and more");
-        assert_eq!(cursor(&view, cx), "mine and more".len());
-        type_and_save(cx, "!");
-        assert_eq!(note_texts(dir.path()), ["mine and more!", "theirs"]);
-        keys(cx, "ctrl-z");
-        assert_ne!(
-            editor_text(&view, cx),
-            "mine and more!",
-            "the history came along"
-        );
-
-        wait(cx, CHANGE_NOTICE);
-        assert_eq!(notice(&view, cx), None);
-    }
-
-    #[gpui_kit::test]
-    fn typing_into_a_note_left_open_never_overwrites_a_change_made_elsewhere(
-        cx: &mut TestAppContext,
-    ) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::write(&path, "theirs").unwrap();
-        type_and_save(cx, " too");
-        assert_eq!(note_texts(dir.path()), ["mine too", "theirs"]);
-    }
-
-    #[gpui_kit::test]
-    fn the_apps_own_save_keeps_the_editor_and_its_history(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        saved_note(dir.path(), &view, cx, "first");
-        notice_changes(&view, cx);
-
-        cx.simulate_input(" second");
-        assert_eq!(editor_text(&view, cx), "first second", "the cursor stayed");
-        keys(cx, "ctrl-z");
-        keys(cx, "ctrl-z");
-        assert_eq!(editor_text(&view, cx), "", "and so did the history");
-        assert_eq!(notice(&view, cx), None);
-    }
-
-    #[gpui_kit::test]
-    fn a_note_only_touched_elsewhere_keeps_its_editor_and_shows_the_new_date(
-        cx: &mut TestAppContext,
-    ) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "first");
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .unwrap();
-        notice_changes(&view, cx);
-        cx.update(|_, cx| {
-            let loaded = view.read(cx).loaded.as_ref().unwrap();
-            assert_eq!(loaded.modified, SystemTime::UNIX_EPOCH);
-        });
-
-        type_and_save(cx, "!");
-        assert_eq!(note_texts(dir.path()), ["first!"], "the cursor stayed");
-    }
-
-    #[gpui_kit::test]
-    fn a_note_changed_elsewhere_shows_as_it_changes(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::write(&path, "theirs").unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(editor_text(&view, cx), "theirs");
-        assert_eq!(titles(&view, cx), ["theirs"]);
-
-        type_and_save(cx, "ours, ");
-        assert_eq!(note_texts(dir.path()), ["ours, theirs"]);
-        assert_eq!(notice(&view, cx), None);
-    }
-
-    #[gpui_kit::test]
-    fn typing_taken_back_takes_the_change_made_elsewhere(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        cx.simulate_input("!");
-        fs::write(&path, "theirs").unwrap();
-        keys(cx, "backspace");
-        assert_eq!(editor_text(&view, cx), "mine");
-
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["theirs"], "nothing new to keep");
-        assert_eq!(editor_text(&view, cx), "theirs");
-    }
-
-    #[gpui_kit::test]
-    fn a_note_deleted_elsewhere_while_typing_comes_back(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::remove_file(&path).unwrap();
-        type_and_save(cx, " still");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "mine still");
-        assert_eq!(note_texts(dir.path()), ["mine still"]);
-    }
-
-    #[gpui_kit::test]
-    fn a_change_that_lands_in_the_middle_of_a_save_is_kept_beside_the_typed_text(
-        cx: &mut TestAppContext,
-    ) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        cx.simulate_input(" and more");
-        let theirs = path.clone();
-        at_gap(1, move || fs::write(theirs, "theirs").unwrap());
-
-        wait(cx, SAVE_DELAY);
-        assert!(every_gap_was_reached());
-        assert_eq!(note_texts(dir.path()), ["mine and more", "theirs"]);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
-        assert_eq!(editor_text(&view, cx), "mine and more");
-        assert!(notice(&view, cx).unwrap().contains("new note"));
-    }
-
-    #[gpui_kit::test]
-    fn a_change_that_lands_in_the_middle_of_a_removal_keeps_the_file(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        keys(cx, "ctrl-a backspace");
-        at_gap(1, move || fs::write(path, "theirs").unwrap());
-
-        wait(cx, SAVE_DELAY);
-        assert!(every_gap_was_reached());
-        assert_eq!(note_texts(dir.path()), ["theirs"]);
-        assert_eq!(titles(&view, cx), ["theirs"]);
-        assert!(notice(&view, cx).unwrap().contains("wasn't removed"));
-    }
-
-    #[gpui_kit::test]
-    fn a_change_that_lands_in_the_middle_of_delete_forever_keeps_the_note(cx: &mut TestAppContext) {
-        let (dir, view, cx, id) = with_one_trashed_note(cx);
-        let path = dir.path().join(".trash").join(&id);
-        click("delete-forever", cx);
-        at_gap(1, move || fs::write(path, "rewritten elsewhere").unwrap());
-
-        click("confirm", cx);
-        assert!(every_gap_was_reached());
-        assert_eq!(trashed_texts(dir.path()), ["rewritten elsewhere"]);
-        assert_eq!(editor_text(&view, cx), "rewritten elsewhere");
-        assert!(notice(&view, cx).unwrap().contains("wasn't deleted"));
-    }
-
-    #[gpui_kit::test]
-    fn emptying_a_note_changed_elsewhere_keeps_the_file(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::write(&path, "theirs").unwrap();
-
-        keys(cx, "ctrl-a backspace");
-        wait(cx, SAVE_DELAY);
-        assert_eq!(note_texts(dir.path()), ["theirs"]);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        assert_eq!(titles(&view, cx), ["theirs"]);
-        assert!(notice(&view, cx).unwrap().contains("wasn't removed"));
-    }
-
-    #[gpui_kit::test]
-    fn a_change_elsewhere_leaves_the_keyboard_in_find(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        find(cx, "th");
-        fs::write(&path, "theirs").unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(editor_text(&view, cx), "theirs");
-
-        cx.simulate_input("eir");
-        cx.run_until_parked();
-        assert!(filter_is_open(&view, cx));
-        assert!(!editor_is_focused(&view, cx));
-        assert_eq!(editor_text(&view, cx), "theirs", "the words went to Find");
-
-        fs::remove_file(&path).unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(selection(&view, cx), Selection::Blank);
-        cx.simulate_input("s");
-        cx.run_until_parked();
-        assert!(filter_is_open(&view, cx));
-        assert_eq!(editor_text(&view, cx), "");
-        assert!(note_texts(dir.path()).is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn moving_to_trash_stops_when_the_note_changed_elsewhere(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::write(&path, "theirs").unwrap();
-        cx.simulate_input(" too");
-
-        keys(cx, "ctrl-shift-backspace");
-        assert_eq!(note_texts(dir.path()), ["mine too", "theirs"]);
-        assert!(trashed_texts(dir.path()).is_empty());
-        assert_eq!(editor_text(&view, cx), "mine too");
-
-        keys(cx, "ctrl-shift-backspace");
-        assert_eq!(note_texts(dir.path()), ["theirs"]);
-        assert_eq!(trashed_texts(dir.path()), ["mine too"]);
-    }
-
-    #[gpui_kit::test]
-    fn closing_keeps_both_versions(cx: &mut TestAppContext) {
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        fs::write(&path, "theirs").unwrap();
-        cx.simulate_input(" too");
-        assert!(cx.simulate_close());
-        assert_eq!(note_texts(dir.path()), ["mine too", "theirs"]);
-    }
-
-    #[gpui_kit::test]
-    fn a_note_with_windows_line_endings_is_saved_in_its_own_file(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("note.md");
-        fs::write(&path, "one\r\ntwo").unwrap();
-        let (dir, view, cx) = open_with(cx, dir);
-        keys(cx, "alt-down");
-        let shown = editor_text(&view, cx);
-
-        cx.simulate_input("!");
-        keys(cx, "backspace");
-        notice_changes(&view, cx);
-        wait(cx, SAVE_DELAY);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "one\r\ntwo");
-        assert_eq!(editor_text(&view, cx), shown);
-
-        type_and_save(cx, "zero ");
-        assert_eq!(note_texts(dir.path()).len(), 1, "no second note");
-        assert!(fs::read_to_string(&path).unwrap().starts_with("zero "));
-    }
-
-    #[gpui_kit::test]
-    fn a_trashed_note_deleted_elsewhere_waits_for_an_open_question(cx: &mut TestAppContext) {
-        let (dir, view, cx, id) = with_one_trashed_note(cx);
-        click("delete-forever", cx);
-        fs::remove_file(dir.path().join(".trash").join(&id)).unwrap();
-        notice_changes(&view, cx);
-        assert_eq!(selection(&view, cx), Selection::Trashed(id));
-        assert!(question_is_open(cx));
-    }
-
-    #[gpui_kit::test]
-    fn the_watcher_shows_a_change_while_the_window_stays_in_front(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (dir, view, cx) = open(cx);
-        let path = saved_note(dir.path(), &view, cx, "mine");
-        cx.update(|window, cx| view.update(cx, |this, cx| this.watch_notes(window, cx)));
-        cx.run_until_parked();
-
-        let arriving = dir.path().join(".trash/arriving");
-        fs::write(&arriving, "theirs").unwrap();
-        fs::rename(&arriving, &path).unwrap();
-
-        let until_listed = |cx: &mut VisualTestContext, expected: &str| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while titles(&view, cx) != [expected] {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{expected} never showed"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-                wait(cx, FOLDER_SETTLE);
-            }
-        };
-        until_listed(cx, "theirs");
-        assert_eq!(editor_text(&view, cx), "theirs");
-
-        type_and_save(cx, "ours, ");
-        std::thread::sleep(Duration::from_millis(200));
-        wait(cx, FOLDER_SETTLE);
-        assert_eq!(editor_text(&view, cx), "ours, theirs");
-        assert_eq!(note_texts(dir.path()), ["ours, theirs"]);
-        assert_eq!(cursor(&view, cx), "ours, ".len());
-
-        let other = tempfile::tempdir().unwrap();
-        cx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_notes_dir(Some(NotesDir::new(other.path())), window, cx)
-            });
-        });
-        fs::write(other.path().join("there.md"), "there").unwrap();
-        until_listed(cx, "there");
     }
 
     #[test]
-    #[ignore = "writes images for visual review"]
+    fn shortcuts_dialog_toggles_via_keyboard_over_glassy_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, _) = headless(dir.path());
+        rt.update(|s, _| {
+            s.set_desktop_for_test(Desktop {
+                transparency: Transparency::Glassy,
+                ..Desktop::default()
+            });
+        });
+        rt.key(KeyEvent {
+            key: Key::Function(1),
+            mods: Mods::default(),
+        });
+        rt.frame(0.05);
+        assert!(rt.find("shortcuts-surface").is_some());
+
+        let t = Theme::tokyo_night();
+        let root_bg = desktop::root_background(&t, &rt.state.desktop, true);
+        if !MAC {
+            assert!(root_bg.a < 1.0, "glassy background must be translucent");
+        }
+        assert_eq!(t.background.a, 1.0, "dialog surface stays opaque");
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.10);
+        assert!(rt.find("shortcuts-surface").is_none());
+    }
+
+    #[test]
+    #[ignore = "renders PNG screenshots to BROUYON_SCREENSHOTS"]
     fn screenshots() {
-        use gpui_kit::{AnyWindowHandle, AppContext as _, HeadlessAppContext};
-        use std::sync::Arc;
-
-        const SAMPLE: &str = "# Courses du samedi é\n\n\
-            Du **gras**, de l'*italique*, du `code`, un [lien](https://omarchy.org) et ~~barré~~.\n\n\
-            ## Un sous-titre avec **du gras**\n\n\
-            - pain\n- [x] café\n- [ ] 日本語\n\n1. premier\n2. second\n\n\
-            > une citation sur une ligne\n\n---\n\n\
-            ```\ndu code\n```\n\n\
-            Une très longue ligne pour vérifier que le texte passe bien à la ligne tout seul \
-            dans la fenêtre sans jamais avoir besoin de faire défiler horizontalement, parce \
-            que personne ne veut ça dans un bloc-notes, même sur un écran très large.\n";
-
-        let out = std::path::PathBuf::from(
-            std::env::var_os("BROUYON_SCREENSHOTS").expect("set BROUYON_SCREENSHOTS to a folder"),
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("BROUYON_SCREENSHOTS")
+                .unwrap_or_else(|_| "/tmp/brouyon-rune-shots".into()),
         );
-        fs::create_dir_all(&out).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&NotesDir::new(dir.path())).unwrap();
-        for (name, text) in [
-            ("2026-11-06 09-40-00.md", SAMPLE),
-            ("2026-11-05 18-00-00.md", "Idée pour plus tard\nsuite"),
-            (
-                "2026-11-04 12-00-00.md",
-                "Un titre vraiment très long qui ne tient pas dans la largeur de la colonne",
-            ),
-            (
-                ".trash/2026-11-01 08-00-00.md",
-                "# Note jetée\n\nDans la corbeille.",
-            ),
-            (".trash/2026-10-30 08-00-00.md", "Une autre note jetée"),
-        ] {
-            fs::write(dir.path().join(name), text).unwrap();
-        }
+        fs::create_dir_all(&out_dir).unwrap();
+        let prefix = if MAC { "mac-" } else { "" };
 
-        let mut cx = HeadlessAppContext::with_platform(
-            gpui_kit::platform::current_platform(true).text_system(),
-            Arc::new(crate::assets::Assets),
-            gpui_kit::platform::current_headless_renderer,
-        );
-        cx.update(|cx| {
-            gpui_omarchy::init(cx);
-            init(cx);
-            apply_theme(ThemeMode::Omarchy, cx);
-        });
-
-        fn capture(
-            cx: &mut HeadlessAppContext,
-            window: AnyWindowHandle,
-            path: &Path,
-        ) -> image::RgbaImage {
-            let draw = |cx: &mut HeadlessAppContext| {
-                cx.run_until_parked();
-                cx.update_window(window, |_, window, cx| {
-                    window.refresh();
-                    window.draw(cx).clear(cx);
-                })
-                .unwrap();
+        let snap = |name: &str, size: &str, setup: fn(&mut Brouyon)| -> std::path::PathBuf {
+            let dir = tempfile::tempdir().unwrap();
+            let path = out_dir.join(format!("{prefix}{name}.png"));
+            let path_str = path.to_string_lossy().into_owned();
+            let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+            let config = Config::for_test(dir.path());
+            let desktop = Desktop::default();
+            let mut state = Brouyon::new(store, config, desktop, None);
+            setup(&mut state);
+            TEST_STATE.with(|slot| {
+                *slot.borrow_mut() = Some(state);
+            });
+            let font = if MAC {
+                macos::mono_font()
+            } else {
+                "JetBrainsMono Nerd Font"
             };
-            // Button fills ease to a new state on this clock, which only moves
-            // when told to: draw once to start them, then again at their end.
-            draw(cx);
-            cx.advance_clock(Duration::from_millis(200));
-            draw(cx);
-            let image = cx.capture_screenshot(window).unwrap();
-            assert!(
-                image
-                    .pixels()
-                    .any(|pixel| pixel.0[..3] != image.get_pixel(0, 0).0[..3])
-            );
-            image.save(path).unwrap();
-            image
-        }
-
-        let mut config = Config::for_test(dir.path());
-        config.idle = None;
-        let narrow_config = config.clone();
-        let window = cx
-            .open_window(size(px(1060.), px(760.)), |window, cx| {
-                cx.new(|cx| Brouyon::new(store, config, window, cx))
+            let spec_app = App::new(AppSpec {
+                min_size: Some((480.0, 320.0)),
+                families: (font, font),
+                poll: Some(|s: &mut Brouyon, now, tx| s.poll(now, tx)),
+                ..AppSpec::new("Brouyon", (1060.0, 760.0), init_test_brouyon, view)
             })
-            .unwrap();
-        let any_window: AnyWindowHandle = window.into();
-
-        capture(&mut cx, any_window, &out.join("01-blank.png"));
-
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.select(Selection::Note("2026-11-06 09-40-00.md".into()), window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("02-note.png"));
-
-        window
-            .update(&mut cx, |this, _, cx| {
-                this.copy_menu_open = true;
-                cx.notify();
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("02-copy-menu.png"));
-        window
-            .update(&mut cx, |this, _, cx| {
-                this.copy_menu_open = false;
-                this.copy_note(CopyFormat::Text, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("02-copied.png"));
-        window
-            .update(&mut cx, |this, _, cx| {
-                this.copied = None;
-                this.set_copy_as(CopyFormat::Markdown, cx);
-            })
-            .unwrap();
-
-        let look_for =
-            |this: &mut Brouyon, words: &str, window: &mut Window, cx: &mut Context<Brouyon>| {
-                this.open_filter(window, cx);
-                this.filter
-                    .update(cx, |state, cx| state.set_value(words, window, cx));
+            .window_options(rune::WindowOptions {
+                transparent: true,
+                ..Default::default()
+            });
+            let spec_app = if title_bar::DRAWN {
+                spec_app.titlebar(title_bar::titlebar(BAR_HEIGHT * 16.0))
+            } else {
+                spec_app
             };
-        window
-            .update(&mut cx, |this, window, cx| {
-                look_for(this, "pour", window, cx)
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("02-finding.png"));
-        window
-            .update(&mut cx, |this, window, cx| {
-                look_for(this, "introuvable", window, cx)
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("02-nothing-found.png"));
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.close_filter();
-                this.focus_content(window, cx);
-                cx.notify();
-            })
-            .unwrap();
-
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.problem = Some("Couldn't save: disque plein (os error 28)".into());
-                cx.notify();
-                let _ = window;
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("03-save-error.png"));
-
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.problem = None;
-                this.toggle_trash(window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("04-trash.png"));
-
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.ask(Confirm::EmptyTrash, window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("05-confirm.png"));
-
-        window
-            .update(&mut cx, |this, window, cx| this.answer(false, window, cx))
-            .unwrap();
-
-        let app = window.update(&mut cx, |_, _, cx| cx.entity()).unwrap();
-        let settings = cx
-            .open_window(size(px(760.), px(560.)), |window_, cx| {
-                cx.new(|cx| SettingsWindow::new(app.clone(), window, window_, cx))
-            })
-            .unwrap();
-        let any_settings: AnyWindowHandle = settings.into();
-        capture(
-            &mut cx,
-            any_settings,
-            &out.join("06-settings-appearance.png"),
-        );
-        settings
-            .update(&mut cx, |this, _, cx| this.show_section_for_test(1, cx))
-            .unwrap();
-        capture(&mut cx, any_settings, &out.join("07-settings-notes.png"));
-        settings
-            .update(&mut cx, |this, window, cx| {
-                this.open_idle_list_for_test(window, cx);
-            })
-            .unwrap();
-        capture(
-            &mut cx,
-            any_settings,
-            &out.join("08-settings-idle-list.png"),
-        );
-        settings
-            .update(&mut cx, |this, window, cx| {
-                this.open_idle_list_for_test(window, cx);
-                this.show_section_for_test(2, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_settings, &out.join("09-settings-about.png"));
-
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.show_notes(window, cx);
-                this.select(Selection::Note("2026-11-06 09-40-00.md".into()), window, cx);
-                this.set_theme(ThemeMode::Light, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("10-light-theme.png"));
-        settings
-            .update(&mut cx, |this, _, cx| this.show_section_for_test(0, cx))
-            .unwrap();
-        capture(&mut cx, any_settings, &out.join("11-settings-light.png"));
-
-        window
-            .update(&mut cx, |this, _, cx| {
-                this.set_theme(ThemeMode::Dark, cx);
-                this.set_text_percent(TextPercent::nearest(200), cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("12-large-text.png"));
-        settings
-            .update(&mut cx, |this, _, cx| this.show_section_for_test(1, cx))
-            .unwrap();
-        capture(
-            &mut cx,
-            any_settings,
-            &out.join("13-settings-large-text.png"),
-        );
-
-        let narrow_window = cx
-            .open_window(size(px(500.), px(420.)), |window, cx| {
-                let store = Store::open(&NotesDir::new(dir.path())).unwrap();
-                cx.new(|cx| Brouyon::new(store, narrow_config, window, cx))
-            })
-            .unwrap();
-        let narrow: AnyWindowHandle = narrow_window.into();
-        window
-            .update(&mut cx, |this, _, cx| {
-                this.set_text_percent(TextPercent::nearest(100), cx)
-            })
-            .unwrap();
-        capture(&mut cx, narrow, &out.join("14-narrow.png"));
-        narrow_window
-            .update(&mut cx, |this, window, cx| {
-                look_for(this, "pour", window, cx)
-            })
-            .unwrap();
-        capture(&mut cx, narrow, &out.join("14-narrow-finding.png"));
-        narrow_window
-            .update(&mut cx, |this, window, cx| this.toggle_trash(window, cx))
-            .unwrap();
-        capture(&mut cx, narrow, &out.join("14-narrow-trash.png"));
-        narrow_window
-            .update(&mut cx, |this, window, cx| {
-                this.show_notes(window, cx);
-                this.select(Selection::Note("2026-11-06 09-40-00.md".into()), window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, narrow, &out.join("14-narrow-note.png"));
-        narrow_window
-            .update(&mut cx, |this, window, cx| {
-                this.select(Selection::Blank, window, cx);
-                this.toggle_shortcuts(window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, narrow, &out.join("14-narrow-shortcuts.png"));
-
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.toggle_shortcuts(window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, any_window, &out.join("15-shortcuts.png"));
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.toggle_shortcuts(window, cx);
-                this.select(Selection::Blank, window, cx);
-                this.set_theme(ThemeMode::Light, cx);
-            })
-            .unwrap();
-
-        let solid = capture(&mut cx, any_window, &out.join("16-solid.png"));
-        cx.update(|cx| cx.global_mut::<Desktop>().transparency = Transparency::Glassy);
-        let glassy = capture(&mut cx, any_window, &out.join("17-glassy.png"));
-        for (place, x, y) in [
-            ("note list", 120, 700),
-            ("editor", 700, 500),
-            ("status strip", 600, 742),
-        ] {
-            let before = solid.get_pixel(x, y).0;
-            let after = glassy.get_pixel(x, y).0;
-            for channel in 0..3 {
-                let ratio = f32::from(after[channel]) / f32::from(before[channel]);
-                assert!(
-                    (0.58..0.70).contains(&ratio),
-                    "{place}: {before:?} became {after:?}"
-                );
-            }
-        }
-        capture(&mut cx, any_settings, &out.join("18-glassy-settings.png"));
-
-        let background = solid.get_pixel(120, 700).0;
-        let has_solid_background =
-            |image: &image::RgbaImage| image.pixels().any(|pixel| pixel.0 == background);
-        assert!(!has_solid_background(&glassy));
-        window
-            .update(&mut cx, |this, window, cx| {
-                this.ask(Confirm::EmptyTrash, window, cx);
-            })
-            .unwrap();
-        let confirm = capture(&mut cx, any_window, &out.join("19-glassy-confirm.png"));
-        assert!(has_solid_background(&confirm));
-        window
-            .update(&mut cx, |this, window, cx| this.answer(false, window, cx))
-            .unwrap();
-
-        let readme_dir = tempfile::tempdir().unwrap();
-        for (days_ago, name, text) in [
-            (
-                0,
-                "2026-11-06 09-40-00.md",
-                "# Ideas for the weekend\n\n\
-                 Walk to the old mill if it stays dry.\n\n\
-                 Otherwise the **market**, and the *bakery* on the way back.\n\n\
-                 ## To bring\n\n- [x] Thermos\n- [ ] Rain jacket\n- [ ] Map of the valley\n\n\
-                 > Leave before the bakery sells out.\n\n\
-                 Ask about the `opening hours` on Sunday.\n",
-            ),
-            (
-                1,
-                "2026-11-05 18-00-00.md",
-                "Book recommendations\nfrom the club",
-            ),
-            (
-                2,
-                "2026-11-04 12-00-00.md",
-                "Fix the shelf in the hallway\nTwo screws are missing",
-            ),
-            (
-                4,
-                "2026-11-02 08-30-00.md",
-                "Questions for the plumber\nWhy does the tap drip at night?",
-            ),
-        ] {
-            let path = readme_dir.path().join(name);
-            fs::write(&path, text).unwrap();
-            File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(SystemTime::now() - Duration::from_secs(days_ago * 86_400))
-                .unwrap();
-        }
-        cx.update(|cx| {
-            cx.global_mut::<Desktop>().transparency = Transparency::Opaque;
-            Theme::tokyo_night().apply(cx);
-        });
-        let readme_store = Store::open(&NotesDir::new(readme_dir.path())).unwrap();
-        let mut readme_config = Config::for_test(readme_dir.path());
-        readme_config.idle = None;
-        let readme = cx
-            .open_window(size(px(1060.), px(760.)), |window, cx| {
-                cx.new(|cx| Brouyon::new(readme_store, readme_config, window, cx))
-            })
-            .unwrap();
-        readme
-            .update(&mut cx, |this, window, cx| {
-                this.select(Selection::Note("2026-11-06 09-40-00.md".into()), window, cx);
-            })
-            .unwrap();
-        capture(&mut cx, readme.into(), &out.join("readme.png"));
-    }
-
-    #[test]
-    fn dates_are_short_and_relative_to_now() {
-        let now = chrono::Local
-            .with_ymd_and_hms(2026, 11, 6, 15, 0, 0)
-            .unwrap();
-        let at = |y, m, d, h, min| -> SystemTime {
-            chrono::Local
-                .with_ymd_and_hms(y, m, d, h, min, 0)
-                .unwrap()
-                .into()
+            spec_app
+                .args(
+                    [
+                        "brouyon", "--snap", &path_str, "--size", size, "--scale", "2", "--settle",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                )
+                .try_run()
+                .expect("headless snap");
+            path
         };
-        assert_eq!(format_date(at(2026, 11, 6, 9, 42), now), "09:42");
-        assert_eq!(format_date(at(2026, 11, 5, 23, 59), now), "Yesterday");
-        assert_eq!(format_date(at(2026, 11, 4, 12, 0), now), "4 Nov");
-        assert_eq!(format_date(at(2025, 12, 31, 12, 0), now), "31 Dec 2025");
+
+        snap("markdown-note", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+        });
+        snap("light", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+            s.set_theme_for_test(ThemeMode::Light);
+        });
+        snap("find", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+            s.open_find_for_test("bakery");
+        });
+        snap("shortcuts", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+            s.open_shortcuts_for_test();
+        });
+        snap("confirm", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+            s.open_confirm_empty_trash_for_test();
+        });
+        let glassy_path = snap("glassy", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+            s.set_desktop_for_test(Desktop {
+                transparency: Transparency::Glassy,
+                ..Desktop::default()
+            });
+            s.open_shortcuts_for_test();
+        });
+
+        if !MAC {
+            let img = image::open(&glassy_path).unwrap().to_rgba8();
+            let corner_alpha = img.get_pixel(20, 20)[3];
+            let center_alpha = img.get_pixel(img.width() / 2, img.height() / 2)[3];
+            assert!(
+                corner_alpha < 255,
+                "expected translucent glassy corner pixel, got alpha={corner_alpha}"
+            );
+            assert_eq!(
+                center_alpha, 255,
+                "expected opaque dialog center pixel, got alpha={center_alpha}"
+            );
+        }
     }
 }

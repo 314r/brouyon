@@ -1,4 +1,4 @@
-# Builds and tests Brouyon on macOS, whose native code Linux never compiles.
+# Builds and tests Brouyon on macOS, whose platform defaults Linux never compiles.
 name: macOS
 
 on:
@@ -10,9 +10,6 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # GPUI compiles its shaders with it. From Xcode 26 it is a separate download.
-      - name: Metal compiler
-        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       # The Rust that mise.toml pins.
       - uses: jdx/mise-action@v2
       - run: cargo test --locked

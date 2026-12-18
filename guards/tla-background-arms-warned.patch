@@ -1,0 +1,15 @@
+diff --git i/verify/SaveAndLeave.tla w/verify/SaveAndLeave.tla
+index c32360a..4c2c0bd 100644
+--- i/verify/SaveAndLeave.tla
++++ w/verify/SaveAndLeave.tla
+@@ -182,8 +182,8 @@ BackgroundFlush ==
+                          ext_unseen, editor_text, disk_writable, closed,
+                          closed_without_warning, overwritten_edit
+                        >>
+-               ELSE \* Background failure calls background_refused() -> stays Pending, never LeaveWarned.
+-                    /\ save_state' = "Pending"
++               ELSE \* Old bug: background failure armed LeaveWarned.
++                    /\ save_state' = "LeaveWarned"
+                     /\ UNCHANGED <<
+                          disk_text, ext_unseen, extra_notes, editor_text,
+                          loaded_text, writing_temp, disk_writable, closed,

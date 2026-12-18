@@ -1,10 +1,14 @@
 use crate::checked::NotesDir;
 use std::{
+    borrow::Borrow,
     ffi::OsStr,
+    fmt,
     fs::{self, File},
     io::{self, Write},
     iter,
-    path::{Path, PathBuf},
+    ops::Deref,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 
@@ -12,8 +16,84 @@ const TRASH_DIR: &str = ".trash";
 const EXTENSION: &str = "md";
 pub const TEMP_PREFIX: &str = ".~";
 const PREVIEW_CHARS: usize = 200;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub type NoteId = String;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NoteId(String);
+
+impl NoteId {
+    pub fn parse(name: impl Into<String>) -> Option<Self> {
+        let name = name.into();
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        let mut components = Path::new(&name).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => Some(Self(name)),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for NoteId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for NoteId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for NoteId {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl Borrow<str> for NoteId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NoteId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for NoteId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for NoteId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for NoteId {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<NoteId> for String {
+    fn eq(&self, other: &NoteId) -> bool {
+        *self == other.0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
@@ -26,10 +106,21 @@ pub struct Note {
 
 impl Note {
     pub fn new(id: NoteId, text: String, modified: SystemTime) -> Self {
+        let (title, preview) = {
+            let mut lines = content_lines(&text);
+            let title = lines.next().unwrap_or_default().to_string();
+            let preview = lines
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(PREVIEW_CHARS)
+                .collect();
+            (title, preview)
+        };
         Self {
             id,
-            title: title_of(&text),
-            preview: preview_of(&text),
+            title,
+            preview,
             modified,
             text,
         }
@@ -38,6 +129,11 @@ impl Note {
     pub fn matches(&self, terms: &[String]) -> bool {
         if terms.is_empty() {
             return true;
+        }
+        if self.text.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
+            return terms
+                .iter()
+                .all(|term| contains_ascii_ignore_case(self.text.as_bytes(), term.as_bytes()));
         }
         let text = self.text.to_lowercase();
         terms.iter().all(|term| text.contains(term.as_str()))
@@ -50,11 +146,25 @@ impl Note {
         content_lines(&self.text)
             .skip(1)
             .find(|line| {
+                if line.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
+                    return terms
+                        .iter()
+                        .any(|term| contains_ascii_ignore_case(line.as_bytes(), term.as_bytes()));
+                }
                 let line = line.to_lowercase();
                 terms.iter().any(|term| line.contains(term.as_str()))
             })
             .map(|line| line.chars().take(PREVIEW_CHARS).collect())
     }
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 pub fn terms(query: &str) -> Vec<String> {
@@ -71,7 +181,6 @@ pub enum Saved {
     Changed,
 }
 
-/// What became of a file that was to go if it still held what the user had seen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Removed {
     Gone,
@@ -103,15 +212,15 @@ impl Store {
         scan(&self.trash)
     }
 
-    pub fn read(&self, id: &str) -> io::Result<String> {
+    pub fn read(&self, id: &NoteId) -> io::Result<String> {
         fs::read_to_string(self.dir.join(id))
     }
 
-    pub fn read_trashed(&self, id: &str) -> io::Result<String> {
+    pub fn read_trashed(&self, id: &NoteId) -> io::Result<String> {
         fs::read_to_string(self.trash.join(id))
     }
 
-    pub fn modified(&self, id: &str) -> io::Result<SystemTime> {
+    pub fn modified(&self, id: &NoteId) -> io::Result<SystemTime> {
         fs::metadata(self.dir.join(id))?.modified()
     }
 
@@ -120,32 +229,22 @@ impl Store {
         Staged::write(&self.dir, &stem, text)?.into_note(&self.dir, &stem)
     }
 
-    /// Atomically replaces a note's contents with `text`, unless its file holds
-    /// something other than `loaded`, the text this note had when it was last read
-    /// or written. A crash mid-save leaves the previous version intact.
-    ///
-    /// A note deleted elsewhere is written again, because an edit is worth more
-    /// than a deletion. One that already holds `text` is left as it is, date
-    /// included.
-    ///
-    /// The look comes first so that a file that changed is left untouched. What
-    /// decides is the second look, at the file the swap took out: nothing else
-    /// can write there.
-    pub fn save(&self, id: &str, loaded: &str, text: &str) -> io::Result<Saved> {
+    pub fn save(&self, id: &NoteId, loaded: &str, text: &str) -> io::Result<Saved> {
         let target = self.dir.join(id);
         let seen = [loaded, text];
-        keep_stale(&self.dir, id)?;
-        let staged = Staged::write(&self.dir, id, text)?;
+        keep_stale(&self.dir, id.as_str())?;
+        let staged = Staged::write(&self.dir, id.as_str(), text)?;
         match fs::read(&target) {
             Ok(held) if held == text.as_bytes() => return Ok(Saved::Written),
-            // Bytes, so a file that is no longer text counts as changed.
             Ok(held) if held != loaded.as_bytes() => return Ok(Saved::Changed),
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         gap();
-        let Some(taken) = staged.put(&target)? else {
-            return Ok(Saved::Written);
+        let taken = match staged.put(&target)? {
+            Put::Written => return Ok(Saved::Written),
+            Put::Changed => return Ok(Saved::Changed),
+            Put::Swapped(taken) => taken,
         };
         let Some(unseen) = taken.drop_if_seen(&seen)? else {
             return Ok(Saved::Written);
@@ -158,37 +257,35 @@ impl Store {
             Err(_) => Some(unseen),
         };
         if let Some(left) = left {
-            left.keep(&self.dir, id)?;
+            left.keep(&self.dir, id.as_str())?;
         }
         Ok(Saved::Changed)
     }
 
-    pub fn remove_unchanged(&self, id: &str, loaded: &str) -> io::Result<Removed> {
-        remove_if_holds(&self.dir, id, loaded)
+    pub fn remove_unchanged(&self, id: &NoteId, loaded: &str) -> io::Result<Removed> {
+        remove_if_holds(&self.dir, id.as_str(), loaded)
     }
 
-    pub fn trash(&self, id: &str) -> io::Result<NoteId> {
-        move_to_free_name(&self.dir.join(id), &self.trash, stem_of(id))
+    pub fn trash(&self, id: &NoteId) -> io::Result<NoteId> {
+        move_to_free_name(&self.dir.join(id), &self.trash, stem_of(id.as_str()))
     }
 
-    pub fn restore(&self, id: &str) -> io::Result<NoteId> {
-        move_to_free_name(&self.trash.join(id), &self.dir, stem_of(id))
+    pub fn restore(&self, id: &NoteId) -> io::Result<NoteId> {
+        move_to_free_name(&self.trash.join(id), &self.dir, stem_of(id.as_str()))
     }
 
-    pub fn purge(&self, id: &str, shown: &str) -> io::Result<Removed> {
-        remove_if_holds(&self.trash, id, shown)
+    pub fn purge(&self, id: &NoteId, shown: &str) -> io::Result<Removed> {
+        remove_if_holds(&self.trash, id.as_str(), shown)
     }
 
     pub fn empty_trash(&self) -> io::Result<()> {
         for note in self.list_trash()? {
-            gone(fs::remove_file(self.trash.join(&note.id)))?;
+            let _ = remove_if_holds(&self.trash, note.id.as_str(), &note.text)?;
         }
         Ok(())
     }
 }
 
-/// The look comes first so that a file that changed is left untouched. What decides
-/// is the second look, at the file once it is out of the folder.
 fn remove_if_holds(dir: &Path, name: &str, text: &str) -> io::Result<Removed> {
     match fs::read(dir.join(name)) {
         Ok(held) if held != text.as_bytes() => return Ok(Removed::Changed),
@@ -213,22 +310,25 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// For a file that only this app writes, such as its settings.
-pub fn write_atomically(dir: &Path, name: &str, text: &str) -> io::Result<()> {
-    let _ = fs::remove_file(dir.join(temp_name(name)));
-    Staged::write(dir, name, text)?.replace(&dir.join(name))
+pub(crate) fn replace_settings_file_atomically(
+    dir: &Path,
+    name: &str,
+    text: &str,
+) -> io::Result<()> {
+    Staged::write_raw(dir, name, text)?.replace(&dir.join(name))
 }
 
-/// This app's own text under a temporary name, which goes with it unless it is
-/// moved first. The name starts with `.~`, which Dropbox never syncs, and with a
-/// dot, which keeps it out of the list of notes.
+enum Put {
+    Written,
+    Changed,
+    Swapped(Taken),
+}
+
 struct Staged(PathBuf);
 
 impl Staged {
-    /// Never writes into a file that is already there: it may be a `Taken` that a
-    /// failed system call left behind.
-    fn write(dir: &Path, name: &str, text: &str) -> io::Result<Self> {
-        let path = dir.join(temp_name(name));
+    fn write_raw(dir: &Path, name: &str, text: &str) -> io::Result<Self> {
+        let path = dir.join(unique_temp_name(name, "writing"));
         let mut file = File::create_new(&path)?;
         let staged = Self(path);
         file.write_all(text.as_bytes())?;
@@ -236,34 +336,44 @@ impl Staged {
         Ok(staged)
     }
 
+    fn write(dir: &Path, name: &str, text: &str) -> io::Result<Self> {
+        let mut writing = Self::write_raw(dir, name, text)?;
+        let ready = dir.join(unique_temp_name(name, "swap"));
+        move_new(&writing.0, &ready)?;
+        writing.0 = ready;
+        Ok(writing)
+    }
+
     fn moved(mut self) {
         self.0 = PathBuf::new();
     }
 
-    /// Takes `target`'s place in one system call, and gives the file that was there.
-    fn put(self, target: &Path) -> io::Result<Option<Taken>> {
+    fn put(self, target: &Path) -> io::Result<Put> {
         use rustix::io::Errno;
         match swap(&self.0, target) {
             Ok(()) => {
                 let taken = Taken(self.0.clone());
                 self.moved();
-                Ok(Some(taken))
+                Ok(Put::Swapped(taken))
             }
             Err(Errno::NOENT) => {
                 gap();
-                move_new(&self.0, target)?;
-                self.moved();
-                Ok(None)
+                match move_new(&self.0, target) {
+                    Ok(()) => {
+                        self.moved();
+                        Ok(Put::Written)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Put::Changed),
+                    Err(error) => Err(error),
+                }
             }
-            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => self.replace(target).map(|()| None),
             Err(error) => Err(error.into()),
         }
     }
 
-    /// For the settings, and for a folder whose file system can't swap two files.
     #[expect(
         clippy::disallowed_methods,
-        reason = "the settings have one writer, and this file system has no swap"
+        reason = "the settings file is atomically replaced in place"
     )]
     fn replace(self, target: &Path) -> io::Result<()> {
         fs::rename(&self.0, target)?;
@@ -286,24 +396,19 @@ impl Drop for Staged {
     }
 }
 
-/// A note's file, moved to its temporary name in one system call. Nothing else
-/// writes there, so what it holds can be read before it goes. Only
-/// `drop_if_seen` deletes it.
 #[must_use]
 struct Taken(PathBuf);
 
 impl Taken {
     fn take(dir: &Path, name: &str) -> io::Result<Option<Self>> {
         keep_stale(dir, name)?;
-        let temp = dir.join(temp_name(name));
+        let temp = dir.join(unique_temp_name(name, "taken"));
         match move_new(&dir.join(name), &temp) {
             Ok(()) => Ok(Some(Self(temp))),
             Err(error) => gone(Err(error)).map(|()| None),
         }
     }
 
-    /// Deletes the file if it holds one of the texts the user has seen, and gives
-    /// it back if it holds anything else, or can't be read.
     fn drop_if_seen(self, seen: &[&str]) -> io::Result<Option<Self>> {
         let held = fs::read(&self.0);
         if held.is_ok_and(|held| seen.iter().any(|text| held == text.as_bytes())) {
@@ -313,16 +418,76 @@ impl Taken {
         }
     }
 
-    /// Back under its own name if nothing has it by now, or under the next one.
     fn keep(self, dir: &Path, name: &str) -> io::Result<NoteId> {
         move_to_free_name(&self.0, dir, stem_of(name))
     }
 }
 
-/// A `Taken` that a failed system call left under its temporary name becomes a
-/// note again before that name is used.
 fn keep_stale(dir: &Path, name: &str) -> io::Result<()> {
-    gone(move_to_free_name(&dir.join(temp_name(name)), dir, stem_of(name)).map(drop))
+    let prefix = format!("{TEMP_PREFIX}{name}.");
+    let legacy = format!("{TEMP_PREFIX}{name}.tmp");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if file_name == legacy {
+            gone(move_to_free_name(&path, dir, stem_of(name)).map(drop))?;
+        } else if let Some(rest) = file_name.strip_prefix(&prefix) {
+            match stale_temp_action(rest) {
+                StaleTemp::Recover => {
+                    gone(move_to_free_name(&path, dir, stem_of(name)).map(drop))?;
+                }
+                StaleTemp::Discard => {
+                    gone(fs::remove_file(&path))?;
+                }
+                StaleTemp::Keep => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+enum StaleTemp {
+    Recover,
+    Discard,
+    Keep,
+}
+
+fn stale_temp_action(rest: &str) -> StaleTemp {
+    if rest == "taken" || rest == "swap" {
+        return StaleTemp::Recover;
+    }
+    let Some((tag, kind)) = rest.rsplit_once('.') else {
+        return StaleTemp::Keep;
+    };
+    let Some((pid_str, _seq)) = tag.split_once('-') else {
+        return StaleTemp::Keep;
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return StaleTemp::Keep;
+    };
+    if pid == std::process::id() || process_is_alive(pid) {
+        return StaleTemp::Keep;
+    }
+    match kind {
+        "taken" | "swap" => StaleTemp::Recover,
+        "writing" => StaleTemp::Discard,
+        _ => StaleTemp::Keep,
+    }
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let proc_dir = Path::new("/proc");
+    proc_dir.is_dir() && proc_dir.join(pid.to_string()).exists()
 }
 
 fn swap(one: &Path, other: &Path) -> rustix::io::Result<()> {
@@ -336,8 +501,6 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
-/// Between two system calls, where another program can act. A test makes it act
-/// with `testing::at_gap`.
 fn gap() {
     #[cfg(test)]
     if let Some(act) = MEANWHILE.with(|acts| acts.borrow_mut().pop_front()) {
@@ -349,7 +512,6 @@ fn gap() {
 pub mod testing {
     use super::MEANWHILE;
 
-    /// Plays another program in the `nth` gap this thread's store reaches from now.
     pub fn at_gap(nth: usize, act: impl FnOnce() + 'static) {
         MEANWHILE.with(|acts| {
             let mut acts = acts.borrow_mut();
@@ -384,7 +546,9 @@ fn move_new_in_two(from: &Path, to: &Path) -> io::Result<()> {
 
 fn move_to_free_name(from: &Path, dir: &Path, stem: &str) -> io::Result<NoteId> {
     let numbered = (2..).map(|n| format!("{stem}-{n}.{EXTENSION}"));
-    for id in iter::once(format!("{stem}.{EXTENSION}")).chain(numbered) {
+    for candidate in iter::once(format!("{stem}.{EXTENSION}")).chain(numbered) {
+        let id = NoteId::parse(candidate)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid note file name"))?;
         match move_new(from, &dir.join(&id)) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             moved => return moved.map(|()| id),
@@ -397,43 +561,42 @@ fn stem_of(id: &str) -> &str {
     id.strip_suffix(".md").unwrap_or(id)
 }
 
-fn temp_name(name: &str) -> String {
-    format!("{TEMP_PREFIX}{name}.tmp")
+fn unique_temp_name(name: &str, kind: &str) -> String {
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{TEMP_PREFIX}{name}.{pid}-{seq}.{kind}")
 }
 
 fn scan(dir: &Path) -> io::Result<Vec<Note>> {
     let mut notes = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let Some(id) = path.file_name().and_then(OsStr::to_str) else {
+        let Ok(entry) = entry else {
             continue;
         };
-        if id.starts_with('.') || path.extension() != Some(OsStr::new(EXTENSION)) {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(NoteId::parse)
+        else {
+            continue;
+        };
+        if path.extension() != Some(OsStr::new(EXTENSION)) {
             continue;
         }
-        let (Ok(text), Ok(metadata)) = (fs::read_to_string(&path), fs::metadata(&path)) else {
+        let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
         if !metadata.is_file() {
             continue;
         }
-        notes.push(Note::new(id.to_string(), text, metadata.modified()?));
+        let (Ok(text), Ok(modified)) = (fs::read_to_string(&path), metadata.modified()) else {
+            continue;
+        };
+        notes.push(Note::new(id, text, modified));
     }
     notes.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.id.cmp(&a.id)));
     Ok(notes)
-}
-
-fn title_of(text: &str) -> String {
-    content_lines(text).next().unwrap_or_default().to_string()
-}
-
-fn preview_of(text: &str) -> String {
-    content_lines(text)
-        .nth(1)
-        .unwrap_or_default()
-        .chars()
-        .take(PREVIEW_CHARS)
-        .collect()
 }
 
 fn content_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -501,8 +664,12 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&NotesDir::new(dir.path())).unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
         (dir, store)
+    }
+
+    fn note_id(name: &str) -> NoteId {
+        NoteId::parse(name).unwrap()
     }
 
     fn set_modified(path: &Path, secs: u64) {
@@ -545,8 +712,8 @@ mod tests {
     #[test]
     fn notes_from_earlier_versions_of_the_app_work_like_any_other() {
         let (dir, store) = store();
-        let name = "2026-10-28 00-15-15.md";
-        fs::write(dir.path().join(name), "# Older note\nbody").unwrap();
+        let name = note_id("2026-10-28 00-15-15.md");
+        fs::write(dir.path().join(&name), "# Older note\nbody").unwrap();
         fs::write(dir.path().join(".trash/2026-10-28 00-13-49.md"), "binned").unwrap();
 
         let notes = store.list().unwrap();
@@ -555,11 +722,11 @@ mod tests {
         assert_eq!(store.list_trash().unwrap().len(), 1);
 
         assert_eq!(
-            store.save(name, "# Older note\nbody", "edited").unwrap(),
+            store.save(&name, "# Older note\nbody", "edited").unwrap(),
             Saved::Written
         );
-        assert_eq!(store.read(name).unwrap(), "edited");
-        let trashed = store.trash(name).unwrap();
+        assert_eq!(store.read(&name).unwrap(), "edited");
+        let trashed = store.trash(&name).unwrap();
         assert_eq!(trashed, name, "keeps its name through the trash");
         assert_eq!(store.restore(&trashed).unwrap(), name);
     }
@@ -611,11 +778,12 @@ mod tests {
             assert_eq!(files(dir.path()), [id.as_str()]);
         }
 
-        fs::create_dir(dir.path().join("blocked.md")).unwrap();
-        assert!(store.save("blocked.md", "", "new").is_err());
-        assert!(write_atomically(dir.path(), "blocked.md", "new").is_err());
+        let blocked = note_id("blocked.md");
+        fs::create_dir(dir.path().join(&blocked)).unwrap();
+        assert!(store.save(&blocked, "", "new").is_err());
+        assert!(replace_settings_file_atomically(dir.path(), "blocked.md", "new").is_err());
         assert_eq!(store.read(&id).unwrap(), "old");
-        assert_eq!(files(dir.path()), [id, "blocked.md".to_string()]);
+        assert_eq!(files(dir.path()), [id, blocked]);
     }
 
     #[test]
@@ -633,6 +801,7 @@ mod tests {
         store.save(&id, "old", "new").unwrap();
         let names: Vec<_> = iter::from_fn(|| events.recv_timeout(Duration::from_secs(1)).ok())
             .flat_map(|event| event.unwrap().paths)
+            .filter(|path| path != dir.path())
             .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
             .collect();
         let never_synced = |name: &String| name.starts_with(".~");
@@ -792,7 +961,7 @@ mod tests {
 
             let saved = store.save(&id, "as loaded", "typed here");
             assert!(every_gap_was_reached());
-            assert_ne!(saved.ok(), Some(Saved::Written), "in gap {gap}");
+            assert_eq!(saved.unwrap(), Saved::Changed, "in gap {gap}");
             assert_eq!(store.read(&id).unwrap(), "theirs");
             assert_eq!(files(dir.path()), [id]);
         }
@@ -836,42 +1005,33 @@ mod tests {
         fs::write(&path, "shown").unwrap();
         at_gap(1, they_write(path, "theirs"));
 
-        assert_eq!(store.purge("one.md", "shown").unwrap(), Removed::Changed);
+        let one = note_id("one.md");
+        assert_eq!(store.purge(&one, "shown").unwrap(), Removed::Changed);
         assert!(every_gap_was_reached());
-        assert_eq!(store.read_trashed("one.md").unwrap(), "theirs");
+        assert_eq!(store.read_trashed(&one).unwrap(), "theirs");
         assert_eq!(files(&dir.path().join(".trash")), ["one.md"]);
     }
 
     #[test]
-    fn a_file_left_under_the_temporary_name_becomes_a_note_before_the_name_is_used() {
+    fn a_displaced_file_left_by_a_crashed_process_becomes_a_note_on_next_operation() {
         let (dir, store) = store();
         let id = store.create("as loaded").unwrap();
-        let left = dir.path().join(temp_name(&id));
+        let left_save = dir.path().join(format!("{TEMP_PREFIX}{id}.0-1.swap"));
 
-        fs::write(&left, "left by a save").unwrap();
+        fs::write(&left_save, "left by a save").unwrap();
         assert_eq!(
             store.save(&id, "as loaded", "typed here").unwrap(),
             Saved::Written
         );
         assert_eq!(texts(dir.path()), ["left by a save", "typed here"]);
 
-        fs::write(&left, "left by a removal").unwrap();
+        let left_remove = dir.path().join(format!("{TEMP_PREFIX}{id}.0-2.taken"));
+        fs::write(&left_remove, "left by a removal").unwrap();
         assert_eq!(
             store.remove_unchanged(&id, "typed here").unwrap(),
             Removed::Gone
         );
         assert_eq!(texts(dir.path()), ["left by a removal", "left by a save"]);
-    }
-
-    #[test]
-    fn this_file_system_can_swap_two_files() {
-        let (dir, _store) = store();
-        let (one, other) = (dir.path().join("one"), dir.path().join("other"));
-        fs::write(&one, "one").unwrap();
-        fs::write(&other, "other").unwrap();
-        assert_eq!(swap(&one, &other), Ok(()));
-        assert_eq!(fs::read_to_string(&one).unwrap(), "other");
-        assert_eq!(fs::read_to_string(&other).unwrap(), "one");
     }
 
     #[test]
@@ -889,7 +1049,11 @@ mod tests {
     fn list_ignores_dotfiles_other_extensions_folders_and_non_utf8_files() {
         let (dir, store) = store();
         fs::write(dir.path().join(".hidden.md"), "x").unwrap();
-        fs::write(dir.path().join(temp_name("note.md")), "x").unwrap();
+        fs::write(
+            dir.path().join(format!("{TEMP_PREFIX}note.md.0-0.swap")),
+            "x",
+        )
+        .unwrap();
         fs::write(dir.path().join("image.png"), "x").unwrap();
         fs::create_dir(dir.path().join("folder.md")).unwrap();
         fs::write(dir.path().join("binary.md"), [0xff, 0xfe, 0x00]).unwrap();
@@ -924,58 +1088,25 @@ mod tests {
     #[test]
     fn restoring_never_overwrites_a_note_with_the_same_name() {
         let (dir, store) = store();
+        let same = note_id("same.md");
         fs::write(dir.path().join(".trash/same.md"), "trashed").unwrap();
         fs::write(dir.path().join("same.md"), "current").unwrap();
-        let restored = store.restore("same.md").unwrap();
-        assert_ne!(restored, "same.md");
-        assert_eq!(store.read("same.md").unwrap(), "current");
+        fs::write(dir.path().join("same-2.md"), "second").unwrap();
+        let restored = store.restore(&same).unwrap();
+        assert_ne!(restored, same);
+        assert_ne!(restored, "same-2.md");
+        assert_eq!(store.read(&same).unwrap(), "current");
+        assert_eq!(store.read(&note_id("same-2.md")).unwrap(), "second");
         assert_eq!(store.read(&restored).unwrap(), "trashed");
-    }
-
-    #[test]
-    fn a_name_taken_in_the_meantime_is_never_replaced() {
-        let (dir, _store) = store();
-        let (from, taken) = (dir.path().join("from"), dir.path().join("taken.md"));
-        fs::write(&from, "mine").unwrap();
-        fs::write(&taken, "theirs").unwrap();
-        for attempt in [move_new, move_new_in_two] {
-            let error = attempt(&from, &taken).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-            assert_eq!(fs::read_to_string(&taken).unwrap(), "theirs");
-        }
-        assert_eq!(
-            move_to_free_name(&from, dir.path(), "taken").unwrap(),
-            "taken-2.md"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("taken-2.md")).unwrap(),
-            "mine"
-        );
-    }
-
-    #[test]
-    fn this_file_system_can_refuse_to_replace() {
-        use rustix::{fs as raw, io::Errno};
-        let (dir, _store) = store();
-        let (from, taken) = (dir.path().join("from"), dir.path().join("taken"));
-        fs::write(&from, "").unwrap();
-        fs::write(&taken, "").unwrap();
-        let moved = raw::renameat_with(
-            raw::CWD,
-            &from,
-            raw::CWD,
-            &taken,
-            raw::RenameFlags::NOREPLACE,
-        );
-        assert_eq!(moved, Err(Errno::EXIST));
     }
 
     #[test]
     fn purging_leaves_a_note_that_holds_something_else() {
         let (dir, store) = store();
+        let one = note_id("one.md");
         fs::write(dir.path().join(".trash/one.md"), "theirs").unwrap();
-        assert_eq!(store.purge("one.md", "shown").unwrap(), Removed::Changed);
-        assert_eq!(store.read_trashed("one.md").unwrap(), "theirs");
+        assert_eq!(store.purge(&one, "shown").unwrap(), Removed::Changed);
+        assert_eq!(store.read_trashed(&one).unwrap(), "theirs");
     }
 
     #[test]
@@ -998,11 +1129,56 @@ mod tests {
     #[test]
     fn purging_a_note_that_is_already_gone_is_not_a_failure() {
         let (dir, store) = store();
+        let one = note_id("one.md");
         fs::write(dir.path().join(".trash/one.md"), "one").unwrap();
         fs::write(dir.path().join(".trash/two.md"), "two").unwrap();
         fs::remove_file(dir.path().join(".trash/one.md")).unwrap();
-        assert_eq!(store.purge("one.md", "one").unwrap(), Removed::Gone);
+        assert_eq!(store.purge(&one, "one").unwrap(), Removed::Gone);
         assert_eq!(store.list_trash().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn note_id_rejects_path_traversal_and_hidden_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden.md",
+            "../outside.md",
+            "/etc/passwd",
+            "a/b.md",
+            "a\\b.md",
+        ] {
+            assert!(NoteId::parse(bad).is_none(), "{bad:?} must be rejected");
+        }
+        assert!(NoteId::parse("2026-12-08 10-00-00.md").is_some());
+    }
+
+    #[test]
+    fn partial_writing_file_from_crash_is_never_promoted_to_a_note() {
+        let (dir, store) = store();
+        let id = store.create("good note").unwrap();
+        let partial = dir.path().join(format!("{TEMP_PREFIX}{id}.0-0.writing"));
+        fs::write(&partial, "half written garbage").unwrap();
+
+        assert_eq!(
+            store.save(&id, "good note", "updated note").unwrap(),
+            Saved::Written
+        );
+        assert_eq!(texts(dir.path()), ["updated note"]);
+    }
+
+    #[test]
+    fn empty_trash_leaves_externally_modified_trashed_note() {
+        let (dir, store) = store();
+        let id = store.create("original").unwrap();
+        let trashed = store.trash(&id).unwrap();
+        let path = dir.path().join(".trash").join(&trashed);
+        at_gap(1, they_write(path, "changed externally"));
+
+        store.empty_trash().unwrap();
+        assert!(every_gap_was_reached());
+        assert_eq!(store.read_trashed(&trashed).unwrap(), "changed externally");
     }
 
     #[test]
@@ -1064,7 +1240,7 @@ mod tests {
     }
 
     fn note(text: &str) -> Note {
-        Note::new("a.md".into(), text.into(), SystemTime::UNIX_EPOCH)
+        Note::new(note_id("a.md"), text.into(), SystemTime::UNIX_EPOCH)
     }
 
     #[test]

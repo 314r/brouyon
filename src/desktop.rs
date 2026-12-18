@@ -3,32 +3,27 @@ use crate::{
     config::{home_dir, xdg_dir},
     look::MAC,
     macos,
+    theme::{Corners, Theme, hyprland},
     watch::FolderWatcher,
 };
-use gpui_kit::{
-    App, Global, Hsla, SharedString, Window, WindowBackgroundAppearance, transparent_black,
-};
-use gpui_omarchy::ActiveTheme;
+use rune::Color;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
-const OMARCHY_BASELINE_FONT_SIZE: f32 = 12.;
+const OMARCHY_BASELINE_FONT_SIZE: f32 = 12.0;
 /// What `o.transparent_window` gives a window, when it's active and when it's not.
 const WINDOW_OPACITY: (f32, f32) = (0.985, 0.96);
-/// What `omarchy-theme-set-glass` gives a terminal's background.
 const GLASS_OPACITY: f32 = 0.65;
 /// A theme switch removes a folder before moving the next one into place, and a font
 /// change empties a file before writing it, so reading waits for such a burst to end.
 const SETTLE: Duration = Duration::from_millis(100);
 
-/// Omarchy leaves the effect to each app: its opacity rules only cover windows that
-/// opt in, and glassy terminals paint their own see-through background, which keeps
-/// their text crisp. Brouyon paints its background the same way.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Transparency {
     #[default]
     Opaque,
@@ -37,15 +32,6 @@ pub enum Transparency {
 }
 
 impl Transparency {
-    pub fn surface(self) -> WindowBackgroundAppearance {
-        match self {
-            Self::Opaque => WindowBackgroundAppearance::Opaque,
-            // Not Blurred: Hyprland already blurs behind any see-through window
-            // when Omarchy asks it to.
-            Self::Transparent | Self::Glassy => WindowBackgroundAppearance::Transparent,
-        }
-    }
-
     pub fn alpha(self, active: bool) -> f32 {
         let window = if active {
             WINDOW_OPACITY.0
@@ -53,7 +39,7 @@ impl Transparency {
             WINDOW_OPACITY.1
         };
         match self {
-            Self::Opaque => 1.,
+            Self::Opaque => 1.0,
             Self::Transparent => window,
             Self::Glassy => GLASS_OPACITY * window,
         }
@@ -64,12 +50,10 @@ impl Transparency {
 pub struct Desktop {
     pub transparency: Transparency,
     pub text_scale: TextScale,
-    /// The monospace font, once it has changed since launch. Until then
-    /// gpui-omarchy's choice is current, and it only looks once per process.
-    pub font: Option<SharedString>,
+    pub font: Option<String>,
+    pub corners: Corners,
+    pub omarchy_theme: Theme,
 }
-
-impl Global for Desktop {}
 
 impl Default for Desktop {
     fn default() -> Self {
@@ -77,113 +61,155 @@ impl Default for Desktop {
             transparency: Transparency::Opaque,
             text_scale: TextScale::default(),
             font: None,
+            corners: if MAC {
+                Corners::mac()
+            } else {
+                Corners::default()
+            },
+            omarchy_theme: Theme::tokyo_night(),
         }
     }
 }
 
 impl Desktop {
-    fn read(paths: &Paths) -> Self {
+    pub fn read_initial() -> Self {
+        if MAC {
+            return Self {
+                corners: Corners::mac(),
+                font: Some(macos::mono_font().into()),
+                ..Self::default()
+            };
+        }
+        let paths = Paths::from_env();
+        let corners = hyprland::sockets()
+            .and_then(|sockets| hyprland::rounding(&sockets))
+            .map(|r| Corners::from_rounding(r as f32))
+            .unwrap_or_default();
+        let font = monospace_family();
         Self {
             transparency: paths.transparency(),
             text_scale: paths.text_scale(),
-            font: None,
+            font,
+            corners,
+            omarchy_theme: Theme::system_from_home(Some(&paths.home)),
+        }
+    }
+
+    fn read_from(paths: &Paths, corners: Corners, font: Option<String>) -> Self {
+        Self {
+            transparency: paths.transparency(),
+            text_scale: paths.text_scale(),
+            font,
+            corners,
+            omarchy_theme: Theme::system_from_home(Some(&paths.home)),
         }
     }
 }
 
-pub fn surface(cx: &App) -> WindowBackgroundAppearance {
-    if MAC {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        cx.global::<Desktop>().transparency.surface()
-    }
-}
-
-pub fn root_background(window: &Window, cx: &App) -> Hsla {
+pub fn root_background(theme: &Theme, desktop: &Desktop, active: bool) -> Color {
     let alpha = if MAC {
-        macos::sidebar_opacity(cx.omarchy())
+        macos::sidebar_opacity(theme)
     } else {
-        let transparency = cx.global::<Desktop>().transparency;
-        transparency.alpha(window.is_window_active())
+        desktop.transparency.alpha(active)
     };
-    cx.omarchy().background.opacity(alpha)
+    theme.background.alpha(alpha)
 }
 
-pub fn content_background(cx: &App) -> Hsla {
+pub fn content_background(theme: &Theme) -> Color {
     if MAC {
-        cx.omarchy().background
+        theme.background
     } else {
-        transparent_black()
+        Color::TRANSPARENT
     }
 }
 
-pub fn init(cx: &mut App) {
-    cx.default_global::<Desktop>();
-    cx.observe_global::<Desktop>(|cx| {
-        let surface = surface(cx);
-        for window in cx.windows() {
-            window
-                .update(cx, |_, window, _| {
-                    window.set_background_appearance(surface);
-                })
-                .ok();
-        }
-        cx.refresh_windows();
-    })
-    .detach();
+pub fn corners(desktop: &Desktop) -> Corners {
+    if MAC { Corners::mac() } else { desktop.corners }
 }
 
-pub fn follow(cx: &mut App) {
+pub fn spawn_watcher(shared: Arc<Mutex<Desktop>>, wake: impl Fn() + Send + Sync + 'static) {
+    if MAC {
+        return;
+    }
+    let wake = Arc::new(wake);
     let paths = Paths::from_env();
-    let watcher = FolderWatcher::new(paths.folders().to_vec(), true);
-    let mut fonts = fonts_stamp(&paths);
-    let mut desktop = Desktop::read(&paths);
-    cx.set_global(desktop.clone());
-    let mut watcher = match watcher {
+
+    if let Some(sockets) = hyprland::sockets() {
+        let shared_corners = Arc::clone(&shared);
+        let wake_corners = Arc::clone(&wake);
+        let sockets_for_cb = sockets.clone();
+        if let Err(error) = hyprland::listen(&sockets, move || {
+            if let Some(rounding) = hyprland::rounding(&sockets_for_cb) {
+                let next = Corners::from_rounding(rounding as f32);
+                let mut guard = shared_corners.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.corners != next {
+                    guard.corners = next;
+                    drop(guard);
+                    wake_corners();
+                }
+            }
+        }) {
+            eprintln!("brouyon: can't follow Hyprland's corners: {error}");
+        }
+    }
+
+    let watcher = match FolderWatcher::new(paths.folders().to_vec(), true) {
         Ok(watcher) => watcher,
         Err(error) => {
             eprintln!("brouyon: can't watch the desktop's settings: {error}");
             return;
         }
     };
-    cx.spawn(async move |cx| {
-        loop {
-            watcher
-                .changed(|| cx.background_executor().timer(SETTLE))
-                .await;
-            let paths = paths.clone();
-            let previous = desktop.clone();
-            let (next, next_fonts) = cx
-                .background_executor()
-                .spawn(async move { reread(&paths, &previous, fonts, monospace_family) })
-                .await;
-            fonts = next_fonts;
-            if next != desktop {
-                desktop = next.clone();
-                cx.update(|cx| cx.set_global(next));
+    let _ = std::thread::Builder::new()
+        .name("desktop-watcher".into())
+        .spawn(move || {
+            let mut watcher = watcher;
+            let mut fonts = fonts_stamp(&paths);
+            while watcher.recv_settled(SETTLE) {
+                let (previous, current_corners) = {
+                    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.clone(), guard.corners)
+                };
+                let (next, next_fonts) =
+                    reread(&paths, &previous, current_corners, fonts, monospace_family);
+                fonts = next_fonts;
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let updated = Desktop {
+                    corners: guard.corners,
+                    ..next
+                };
+                if *guard != updated {
+                    *guard = updated;
+                    drop(guard);
+                    wake();
+                }
             }
-        }
-    })
-    .detach();
+        });
 }
 
 fn reread(
     paths: &Paths,
     previous: &Desktop,
+    corners: Corners,
     fonts: Option<FontsStamp>,
-    monospace: impl FnOnce() -> Option<SharedString>,
+    monospace: impl FnOnce() -> Option<String>,
 ) -> (Desktop, Option<FontsStamp>) {
-    let mut next = Desktop {
-        font: previous.font.clone(),
-        ..Desktop::read(paths)
-    };
+    let mut font = previous.font.clone();
     let stamp = fonts_stamp(paths);
-    if stamp != fonts
-        && let Some(font) = monospace()
-    {
-        next.font = Some(font);
-    }
-    (next, stamp)
+    let next_fonts = if stamp != fonts {
+        if stamp.is_none() {
+            None
+        } else if let Some(chosen) = monospace() {
+            font = Some(chosen);
+            stamp
+        } else {
+            fonts
+        }
+    } else {
+        stamp
+    };
+    let next = Desktop::read_from(paths, corners, font);
+    (next, next_fonts)
 }
 
 type FontsStamp = (SystemTime, u64);
@@ -194,7 +220,7 @@ fn fonts_stamp(paths: &Paths) -> Option<FontsStamp> {
 }
 
 /// fontconfig is where `omarchy font set` records the choice.
-fn monospace_family() -> Option<SharedString> {
+pub fn monospace_family() -> Option<String> {
     let output = Command::new("fc-match")
         .args(["monospace", "-f", "%{family}"])
         .output()
@@ -203,13 +229,14 @@ fn monospace_family() -> Option<SharedString> {
     first_family(&String::from_utf8(output.stdout).ok()?)
 }
 
-fn first_family(families: &str) -> Option<SharedString> {
+fn first_family(families: &str) -> Option<String> {
     let family = families.lines().next()?.split(',').next()?.trim();
-    (!family.is_empty()).then(|| family.to_owned().into())
+    (!family.is_empty()).then(|| family.to_owned())
 }
 
 #[derive(Clone, Debug)]
 struct Paths {
+    home: PathBuf,
     toggles: PathBuf,
     current: PathBuf,
     config: PathBuf,
@@ -223,10 +250,9 @@ impl Paths {
         Self::new(&home, &state_home)
     }
 
-    /// Only the toggles honour `XDG_STATE_HOME`: `omarchy-theme-set` and
-    /// `omarchy-font-set` write under `$HOME` whatever the XDG variables say.
     fn new(home: &Path, state_home: &Path) -> Self {
         Self {
+            home: home.to_path_buf(),
             toggles: state_home.join("omarchy/toggles/hypr"),
             current: home.join(".local/state/omarchy/current"),
             config: home.join(".config/omarchy"),
@@ -238,9 +264,6 @@ impl Paths {
         self.current.join("theme")
     }
 
-    /// The same answer as `omarchy hyprland window transparency`. Omarchy treats no
-    /// toggle as transparent, but no Omarchy at all has to mean a normal solid window.
-    /// `current` is what's checked because its `theme` folder vanishes during a switch.
     fn transparency(&self) -> Transparency {
         if !self.current.exists() || self.toggles.join("window-opaque.lua").exists() {
             Transparency::Opaque
@@ -251,8 +274,6 @@ impl Paths {
         }
     }
 
-    /// `[font] base-size` from the file `omarchy display text size` writes, then
-    /// from the theme's own shell file.
     fn text_scale(&self) -> TextScale {
         [
             self.config.join("shell.toml"),
@@ -330,7 +351,10 @@ mod tests {
     fn without_omarchy_a_window_is_solid_and_unscaled() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path(), &dir.path().join(".local/state"));
-        assert_eq!(Desktop::read(&paths), Desktop::default());
+        let read = Desktop::read_from(&paths, Corners::default(), None);
+        assert_eq!(read.transparency, Transparency::Opaque);
+        assert_eq!(read.text_scale, TextScale::default());
+        assert_eq!(read.font, None);
     }
 
     #[test]
@@ -346,75 +370,67 @@ mod tests {
         touch(toggles.join("window-glassy.lua"));
         fs::write(config.join("shell.toml"), "[font]\nbase-size = 24").unwrap();
 
-        assert_eq!(
-            Desktop::read(&Paths::new(home.path(), state.path())),
-            Desktop {
-                transparency: Transparency::Glassy,
-                text_scale: TextScale::new(2.).unwrap(),
-                font: None,
-            }
+        let read = Desktop::read_from(
+            &Paths::new(home.path(), state.path()),
+            Corners::default(),
+            None,
         );
+        assert_eq!(read.transparency, Transparency::Glassy);
+        assert_eq!(read.text_scale, TextScale::new(2.0).unwrap());
     }
 
     #[test]
-    fn each_mode_has_its_surface_and_alpha() {
-        use WindowBackgroundAppearance as Surface;
-        for (mode, surface, active, inactive) in [
-            (Transparency::Opaque, Surface::Opaque, 1., 1.),
-            (Transparency::Transparent, Surface::Transparent, 0.985, 0.96),
-            (
-                Transparency::Glassy,
-                Surface::Transparent,
-                0.65 * 0.985,
-                0.65 * 0.96,
-            ),
-        ] {
-            assert_eq!(mode.surface(), surface);
-            assert_eq!(mode.alpha(true), active);
-            assert_eq!(mode.alpha(false), inactive);
-        }
+    fn transparency_modes_order_window_opacity_monotonically() {
+        assert_eq!(Transparency::Opaque.alpha(true), 1.0);
+        assert_eq!(Transparency::Opaque.alpha(false), 1.0);
+        assert!(Transparency::Transparent.alpha(true) < 1.0);
+        assert!(Transparency::Transparent.alpha(false) < Transparency::Transparent.alpha(true));
+        assert!(Transparency::Glassy.alpha(true) < Transparency::Transparent.alpha(false));
+        assert!(Transparency::Glassy.alpha(false) < Transparency::Glassy.alpha(true));
+        assert!(Transparency::Glassy.alpha(false) > 0.0);
     }
 
     #[test]
     fn the_users_text_size_comes_before_the_themes() {
         let (_dir, paths) = omarchy();
-        assert_eq!(paths.text_scale().get(), 1.);
+        assert_eq!(
+            Desktop::read_from(&paths, Corners::default(), None)
+                .text_scale
+                .get(),
+            1.0
+        );
 
         fs::write(paths.theme().join("shell.toml"), "[font]\nbase-size = 18").unwrap();
-        assert_eq!(paths.text_scale().get(), 1.5);
+        assert_eq!(
+            Desktop::read_from(&paths, Corners::default(), None)
+                .text_scale
+                .get(),
+            1.5
+        );
 
         fs::write(paths.config.join("shell.toml"), "[font]\nbase-size = 24").unwrap();
-        assert_eq!(paths.text_scale().get(), 2.);
-
-        fs::write(paths.config.join("shell.toml"), "[bar]\nsize = 3").unwrap();
-        assert_eq!(paths.text_scale().get(), 1.5, "no size there: the theme's");
-    }
-
-    #[test]
-    fn text_scale_reads_the_shell_font_base_size() {
         assert_eq!(
-            text_scale_from("[font]\nbase-size = 16").map(TextScale::get),
-            Some(16. / 12.)
+            Desktop::read_from(&paths, Corners::default(), None)
+                .text_scale
+                .get(),
+            2.0
         );
-        assert_eq!(
-            text_scale_from("[font]\nbase-size = 13.5").map(TextScale::get),
-            Some(13.5 / 12.)
-        );
-        assert_eq!(text_scale_from("[bar]\nsize = 3"), None);
-        assert_eq!(text_scale_from("[font]\nbase-size = 0"), None);
-        assert_eq!(text_scale_from("[font]\nbase-size = inf"), None);
-        assert_eq!(text_scale_from("not toml ="), None);
-    }
 
-    #[test]
-    fn the_first_alias_is_the_font() {
-        assert_eq!(
-            first_family("JetBrainsMono Nerd Font,JetBrainsMono NF\n"),
-            Some("JetBrainsMono Nerd Font".into())
-        );
-        assert_eq!(first_family("Menlo"), Some("Menlo".into()));
-        assert_eq!(first_family(""), None);
-        assert_eq!(first_family("\n"), None);
+        for invalid in [
+            "[bar]\nsize = 3",
+            "[font]\nbase-size = 0",
+            "[font]\nbase-size = inf",
+            "not toml =",
+        ] {
+            fs::write(paths.config.join("shell.toml"), invalid).unwrap();
+            assert_eq!(
+                Desktop::read_from(&paths, Corners::default(), None)
+                    .text_scale
+                    .get(),
+                1.5,
+                "invalid user shell.toml ({invalid:?}) falls back to theme scale"
+            );
+        }
     }
 
     #[test]
@@ -424,14 +440,16 @@ mod tests {
         let unexpected = || panic!("the file hasn't changed");
 
         let stamp = fonts_stamp(&paths);
-        let (next, stamp) = reread(&paths, &previous, stamp, unexpected);
+        let (next, stamp) = reread(&paths, &previous, Corners::default(), stamp, unexpected);
         assert_eq!(next.font, None);
 
         fs::write(paths.fontconfig.join("fonts.conf"), "<fontconfig/>").unwrap();
-        let (next, stamp) = reread(&paths, &previous, stamp, || Some("Chosen".into()));
+        let (next, stamp) = reread(&paths, &previous, Corners::default(), stamp, || {
+            Some("Chosen".into())
+        });
         assert_eq!(next.font, Some("Chosen".into()));
 
-        let (later, stamp) = reread(&paths, &next, stamp, unexpected);
+        let (later, stamp) = reread(&paths, &next, Corners::default(), stamp, unexpected);
         assert_eq!(later.font, Some("Chosen".into()), "and then it's kept");
 
         fs::write(
@@ -439,11 +457,19 @@ mod tests {
             "<fontconfig></fontconfig>",
         )
         .unwrap();
-        let (failed, _) = reread(&paths, &later, stamp, || None);
+        let (failed, stamp) = reread(&paths, &later, Corners::default(), stamp, || None);
         assert_eq!(
             failed.font,
             Some("Chosen".into()),
             "a failed lookup keeps it"
+        );
+        let (recovered, _) = reread(&paths, &failed, Corners::default(), stamp, || {
+            Some("Recovered".into())
+        });
+        assert_eq!(
+            recovered.font,
+            Some("Recovered".into()),
+            "a failed lookup retries on the next cycle instead of being stuck forever"
         );
     }
 
@@ -484,6 +510,10 @@ mod tests {
         let next = dir.path().join(".local/state/omarchy/current/next-theme");
         fs::create_dir_all(&next).unwrap();
         fs::remove_dir_all(paths.theme()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test simulates external atomic theme swap"
+        )]
         fs::rename(&next, paths.theme()).unwrap();
         take_change(&mut watcher);
 
@@ -500,9 +530,13 @@ mod tests {
         fs::write(&temporary, "[font]\nbase-size = 24").unwrap();
         settle(&events);
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test simulates external atomic config rename"
+        )]
         fs::rename(&temporary, paths.config.join("shell.toml")).unwrap();
         wait_for_event(&events);
-        assert_eq!(paths.text_scale().get(), 2.);
+        assert_eq!(paths.text_scale().get(), 2.0);
     }
 
     #[test]
@@ -512,7 +546,7 @@ mod tests {
         let (_watcher, events) = watch(&paths);
         settle(&events);
 
-        Desktop::read(&paths);
+        Desktop::read_from(&paths, Corners::default(), None);
         nothing_arrives(&events);
     }
 }

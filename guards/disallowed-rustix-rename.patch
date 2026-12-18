@@ -1,0 +1,13 @@
+diff --git i/src/store.rs w/src/store.rs
+index eac9b2e..6917106 100644
+--- i/src/store.rs
++++ w/src/store.rs
+@@ -462,7 +462,7 @@ fn process_is_alive(pid: u32) -> bool {
+ 
+ fn swap(one: &Path, other: &Path) -> rustix::io::Result<()> {
+     use rustix::fs;
+-    fs::renameat_with(fs::CWD, one, fs::CWD, other, fs::RenameFlags::EXCHANGE)
++    fs::rename(one, other)
+ }
+ 
+ #[cfg(test)]

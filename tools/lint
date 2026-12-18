@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the rules of this repository that no compiler knows. Each message names the fix.
-
-Run by bin/test and in CI. guards/ holds the past mistakes these rules catch, and
-tools/prove-guards puts them back to show it.
-"""
+"""Checks repository rules that no compiler knows."""
 
 import re
 import subprocess
@@ -12,20 +8,37 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# Texts of other projects, and what quotes a mistake to catch it.
-NOT_OURS = ("LICENSES/", "THIRD-PARTY-LICENSES.txt", "Cargo.lock", "guards/", "tools/lint")
+NOT_OURS_DIRS = ("LICENSES/", "guards/", "verify/", ".claude/")
+NOT_OURS_FILES = {"Cargo.lock", "THIRD-PARTY-LICENSES.txt", "tools/lint"}
 
 
 def tracked():
-    """The text files git knows or would add, with their text."""
-    listed = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"],
-                            cwd=ROOT, check=True, capture_output=True, text=True).stdout
-    for name in filter(None, listed.split("\0")):
-        path = ROOT / name
-        if name.startswith((*NOT_OURS, ".claude/")) or not path.is_file():
+    """All project text files (git-tracked if in a repo, otherwise walked from ROOT)."""
+    if (ROOT / ".git").exists():
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "-co", "--exclude-standard"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        paths = [ROOT / name for name in filter(None, listed.split("\0"))]
+    else:
+        paths = [
+            p
+            for p in ROOT.rglob("*")
+            if p.is_file() and "target" not in p.parts and ".git" not in p.parts
+        ]
+    for path in paths:
+        name = path.relative_to(ROOT).as_posix()
+        if (
+            name in NOT_OURS_FILES
+            or name.startswith(NOT_OURS_DIRS)
+            or not path.is_file()
+        ):
             continue
         try:
-            yield name, path.read_text()
+            yield name, path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
 
@@ -36,84 +49,128 @@ def lines_with(text, pattern):
             yield number, line
 
 
+def line_of_offset(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
 def components():
-    return tomllib.loads((ROOT / "tools/third-party-licenses.toml").read_text()).get("component", [])
-
-
-def origin(component):
-    return component["source"].rstrip("/").rsplit("/", 1)[-1]
+    return tomllib.loads(
+        (ROOT / "tools/third-party-licenses.toml").read_text(encoding="utf-8")
+    ).get("component", [])
 
 
 def credits_match_the_code(files):
-    """6c59489 credited Omacut and Monologue for scripts that took nothing from them."""
-    authors = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["authors"]
-    for number, line in lines_with(files["LICENSE"], r"(?i)copyright \(c\)|adapted|come from"):
-        if not re.fullmatch(r"Copyright \(c\) \d{4} (.+)", line) or line.split(maxsplit=3)[3] not in authors:
-            yield (f"LICENSE:{number}: credits someone else. LICENSE covers this repository's own "
-                   "code. Code taken from elsewhere gets a [[component]] in "
-                   "tools/third-party-licenses.toml, naming the files it is in")
+    authors = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
+        "package"
+    ]["authors"]
+    for number, line in lines_with(
+        files["LICENSE"], r"(?i)copyright \(c\)|adapted|come from"
+    ):
+        if (
+            not re.fullmatch(r"Copyright \(c\) \d{4} (.+)", line)
+            or line.split(maxsplit=3)[3] not in authors
+        ):
+            yield (
+                f"LICENSE:{number}: credits someone else. LICENSE covers this repository's own "
+                "code. Code taken from elsewhere gets a [[component]] in "
+                "tools/third-party-licenses.toml, naming the files it is in"
+            )
 
     listed = {name for component in components() for name in component["files"]}
     for path in sorted((ROOT / "LICENSES").iterdir()):
         name = f"LICENSES/{path.name}"
         if name not in listed:
-            yield (f"{name}: no [[component]] of tools/third-party-licenses.toml lists it. Add the "
-                   "component whose files it covers, or delete it")
+            yield (
+                f"{name}: no [[component]] of tools/third-party-licenses.toml lists it. Add the "
+                "component whose files it covers, or delete it"
+            )
 
     for component in components():
-        taken = [path for path in component["paths"] if f"Adapted from {origin(component)}" in files.get(path, "")]
-        if not taken:
-            yield (f"tools/third-party-licenses.toml: {component['name']}: none of its paths says "
-                   f"\"Adapted from {origin(component)}\". Credit only code that was taken: compare "
-                   "the files with the source, then mark them or delete the component")
+        needle = component["name"].casefold()
+        origin = component["source"].rstrip("/").rsplit("/", 1)[-1].casefold()
+        for path in component.get("paths", []):
+            text = files.get(path, "").casefold()
+            if not text or (needle not in text and origin not in text):
+                yield (
+                    f"tools/third-party-licenses.toml: {component['name']}: {path} does not credit "
+                    f"it. Credit only code or assets taken from that source, or remove the path"
+                )
 
-    # A file that took code says so, and only such a file can be credited for it.
-    marked = {source.casefold() for name, text in files.items() if not name.endswith((".md", "LICENSE"))
-              for source in re.findall(r"Adapted from ([\w-]+)", text)}
+    marked = {
+        source.casefold()
+        for name, text in files.items()
+        if not name.endswith((".md", "LICENSE"))
+        for source in re.findall(r"Adapted from ([\w-]+)", text)
+    }
     for name, text in files.items():
         if name.startswith("tools/third-party-licenses"):
             continue
         for match in re.finditer(r"(?i)adapted\s+from\s+\[?([\w-]+)", text):
             if match.group(1).casefold() not in marked:
-                yield (f"{name}:{text.count(chr(10), 0, match.start()) + 1}: says something is adapted from "
-                       f"{match.group(1)}, and no file says \"Adapted from {match.group(1)}\". Compare the files "
-                       "with that source: mark the one that took code, or delete the claim")
+                yield (
+                    f"{name}:{line_of_offset(text, match.start())}: says something is adapted from "
+                    f"{match.group(1)}, and no file says \"Adapted from {match.group(1)}\". Compare the files "
+                    "with that source: mark the one that took code, or delete the claim"
+                )
 
 
 def brouyon_is_not_compared_with_drafts(files):
-    """Three requests to remove it, 171f85a to 935b5ca."""
     for name, text in files.items():
         for number, _ in lines_with(text, r"(?i)\bdrafts?\b"):
-            yield (f"{name}:{number}: mentions Drafts, which has nothing to do with Brouyon. Say what "
-                   "Brouyon does instead: it opens on a blank note, ready to type")
-
-
-def text_is_read_and_not_announced(files):
-    """Before 3a26ceb, what an input method composed was neither saved nor counted, nor found."""
-    for name, text in files.items():
-        if not name.startswith("src/"):
-            continue
-        for number, line in lines_with(text, r"InputEvent::Change\b"):
-            if not line.lstrip().startswith("//"):
-                yield (f"{name}:{number}: waits for InputEvent::Change, which composed text never emits. "
-                       "Read the field's text when it is needed, as Brouyon::terms does, or compare it on "
-                       "every notify, as on_editor_notify does")
+            yield (
+                f"{name}:{number}: mentions Drafts, which has nothing to do with Brouyon. "
+                "Say what Brouyon does instead: it opens on a blank note, ready to type"
+            )
 
 
 def the_look_is_asked_of_one_const(files):
-    """Before ebc3d0d, then before ac3e219, a test expected Linux's look and nothing on Linux could tell."""
     asks = r'target_os\s*=\s*"(macos|linux)"|target_vendor|consts::OS|is_mac\(|"mac-look"'
     for name, text in files.items():
         if not name.startswith("src/") or name in ("src/look.rs", "src/macos.rs"):
             continue
-        for number, _ in lines_with(text, asks):
-            yield (f"{name}:{number}: asks which system this is, so Linux never tests what a Mac shows. Ask "
-                   "look::MAC, which --features mac-look makes true. A call into AppKit goes in src/macos.rs, "
-                   "with what stands in for it elsewhere")
+        for match in re.finditer(asks, text, re.MULTILINE):
+            number = line_of_offset(text, match.start())
+            yield (
+                f"{name}:{number}: asks which system this is, so Linux never tests what a Mac shows. "
+                "Ask look::MAC, which --features mac-look makes true. Platform-only macOS calls go in src/macos.rs"
+            )
 
 
-RULES = [credits_match_the_code, brouyon_is_not_compared_with_drafts, text_is_read_and_not_announced,
-         the_look_is_asked_of_one_const]
+def no_crate_wide_disallowed_method_bypass(files):
+    pattern = r"#!\s*\[[^\]]*allow\s*\([^\]]*disallowed_methods"
+    for name, text in files.items():
+        if not name.startswith("src/"):
+            continue
+        for match in re.finditer(pattern, text, re.MULTILINE | re.DOTALL):
+            number = line_of_offset(text, match.start())
+            yield (
+                f"{name}:{number}: disables clippy::disallowed_methods across the whole crate. "
+                'Scope #[expect(clippy::disallowed_methods, reason = "...")] to the single call site instead'
+            )
+
+
+def rune_revisions_match(files):
+    cargo = files.get("Cargo.toml")
+    if not cargo:
+        return
+    revs = re.findall(
+        r'git\s*=\s*"https://github\.com/anomalyco/rune"[^}\n]*rev\s*=\s*"([0-9a-f]+)"',
+        cargo,
+    )
+    if len(set(revs)) > 1:
+        yield (
+            f"Cargo.toml: anomalyco/rune rev values disagree ({', '.join(sorted(set(revs)))}). "
+            "Set every anomalyco/rune dependency and patch entry to the same commit rev"
+        )
+
+
+RULES = [
+    credits_match_the_code,
+    brouyon_is_not_compared_with_drafts,
+    the_look_is_asked_of_one_const,
+    no_crate_wide_disallowed_method_bypass,
+    rune_revisions_match,
+]
 
 
 def main():

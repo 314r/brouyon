@@ -1,0 +1,13 @@
+diff --git i/verify/SaveAndLeave.tla w/verify/SaveAndLeave.tla
+index c32360a..0a91f24 100644
+--- i/verify/SaveAndLeave.tla
++++ w/verify/SaveAndLeave.tla
+@@ -172,7 +172,7 @@ BackgroundFlush ==
+                     /\ writing_temp' = "none"
+                     /\ IF disk_text = loaded_text \/ disk_text = editor_text
+                        THEN /\ disk_text' = editor_text
+-                            /\ UNCHANGED extra_notes
++                            /\ extra_notes' = extra_notes \cup (IF writing_temp = "partial" THEN {"partial"} ELSE {})
+                        ELSE /\ extra_notes' = extra_notes \cup {editor_text}
+                             /\ UNCHANGED disk_text
+                     /\ loaded_text' = editor_text

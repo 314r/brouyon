@@ -159,13 +159,27 @@ what a Mac expects of an app:
 
 ## Development
 
+Brouyon is built with [Rune](https://github.com/anomalyco/rune). `Cargo.toml` pins a single
+Rune revision for both the crate and its `[patch.crates-io]` entries; `tools/lint` checks that
+they stay in step.
+
 ```sh
 bin/test
 ```
 
-This runs the tests, with Linux's look and then with a Mac's, and checks that
-`THIRD-PARTY-LICENSES.txt` still matches `Cargo.lock`. After a dependency change, rewrite
-that file with `bin/licenses`.
+This checks formatting (`cargo fmt --check`), runs the tests and Clippy with Linux's look and
+then with a Mac's, checks that `THIRD-PARTY-LICENSES.txt` still matches `Cargo.lock`, and runs
+the repository rules in `tools/lint`. After a dependency change, rewrite the license file with
+`bin/licenses`.
+
+To check the TLA+ model of Brouyon's save, focus-sync, crash-recovery and close protocol
+(`verify/SaveAndLeave.tla`) with TLC, and to verify that every regression patch in `guards/`
+is still caught:
+
+```sh
+verify/check
+tools/prove-guards
+```
 
 Run the app on throwaway notes and settings, kept in `/tmp/brouyon-dev`, so it doesn't
 touch your real ones. It still follows your real theme and transparency, which it only
@@ -175,19 +189,21 @@ reads:
 bin/dev
 ```
 
-To review every screen as an image, with no window on the desktop:
+To review every screen as an image, with no window on the desktop (using Rune's headless
+renderer):
 
 ```sh
 BROUYON_SCREENSHOTS=/tmp/brouyon-shots cargo test screenshots -- --ignored
 ```
 
-This also checks that the see-through parts really are, and writes `readme.png`, the
-picture at the top of this page (`screenshots/markdown-note.png`). Those checks were written
-against Linux's renderer.
+This renders `markdown-note.png` (used at the top of this page as
+`screenshots/markdown-note.png`), `light.png`, `find.png`, `shortcuts.png`, `confirm.png` and
+`glassy.png`, and checks on Linux that the glassy background is see-through while dialogs stay
+opaque.
 
 What a Mac shows, its keys and its labels compile on Linux too: code and tests ask
-`look::MAC`, which `cargo test --features mac-look` makes true there. Only the calls to
-macOS itself, in `src/macos.rs`, need a Mac. The workflow in `.github/workflows/macos.yml`
-builds and tests Brouyon on a Mac at every push. `tools/macos-icon` rewrites
-`macos/brouyon.icns`, the app's icon there, from `macos/brouyon.svg`, and needs
-`rsvg-convert`.
+`look::MAC`, which `cargo test --features mac-look` makes true there. Only the macOS
+defaults in `src/macos.rs` branch on `target_os = "macos"`. The workflow in
+`.github/workflows/macos.yml` builds and tests Brouyon on a Mac at every push.
+`tools/macos-icon` rewrites `macos/brouyon.icns`, the app's icon there, from
+`macos/brouyon.svg`, and needs `rsvg-convert`.

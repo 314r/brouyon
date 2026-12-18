@@ -1,0 +1,15 @@
+diff --git i/src/settings.rs w/src/settings.rs
+index 08d513b..2a7a214 100644
+--- i/src/settings.rs
++++ w/src/settings.rs
+@@ -243,9 +243,7 @@ impl SettingsState {
+     fn sync_from_bridge(&mut self, tx: &mut Tx) -> bool {
+         let (latest, rev) = {
+             let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+-            if guard.rev == self.synced_rev {
+-                return false;
+-            }
++            let _ = self.synced_rev;
+             (guard.snapshot.clone(), guard.rev)
+         };
+         self.synced_rev = rev;

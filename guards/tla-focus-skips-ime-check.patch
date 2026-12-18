@@ -1,0 +1,13 @@
+diff --git i/verify/SaveAndLeave.tla w/verify/SaveAndLeave.tla
+index c32360a..e52bd8e 100644
+--- i/verify/SaveAndLeave.tla
++++ w/verify/SaveAndLeave.tla
+@@ -136,7 +136,7 @@ DiskAvailabilityChanges ==
+ FocusSync ==
+     /\ ~closed
+     /\ LET dirty_editor == editor_text # seen_text
+-           state_after_check == IF dirty_editor THEN "Pending" ELSE save_state
++           state_after_check == save_state
+        IN
+        /\ save_state' = state_after_check
+        /\ IF state_after_check = "Kept" /\ disk_text # loaded_text

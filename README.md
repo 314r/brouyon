@@ -72,7 +72,7 @@ installs it with what it needs, so pacman asks for your password. The first buil
 minutes, and then Brouyon is in the Omarchy launcher. To update, `git pull` and run the last
 line again. `sudo pacman -R brouyon` removes it and leaves your notes alone.
 
-On macOS, with [Xcode](https://developer.apple.com/xcode/) and [mise](https://mise.jdx.dev):
+On macOS, with Xcode Command Line Tools (`xcode-select --install`) and [mise](https://mise.jdx.dev):
 
 ```bash
 git clone https://github.com/314r/brouyon.git
@@ -81,11 +81,8 @@ mise install
 mise exec -- bin/install
 ```
 
-`bin/install` builds `Brouyon.app` and copies it to your Applications folder. Xcode compiles
-what draws the window: from Xcode 26, first fetch that part with
-`xcodebuild -downloadComponent MetalToolchain`, and if `xcrun` can't find `metal`, point the
-tools at Xcode with `sudo xcode-select -s /Applications/Xcode.app`. Deleting the app leaves
-your notes alone.
+`bin/install` builds `Brouyon.app`, signs it for your Mac and copies it to your Applications
+folder. Deleting the app leaves your notes alone.
 
 <div align="right"><a href="#readme-top">↑ back to top</a></div>
 
@@ -153,11 +150,10 @@ It runs on macOS too, where it follows the system between light and dark instead
 
 ## 💛 Thanks
 
-- **[GPUI](https://www.gpui.rs)** by Zed Industries,
-  **[gpui-kit](https://github.com/longbridge/gpui-kit)** by Longbridge and
-  **[gpui-omarchy](https://github.com/huacnlee/gpui-omarchy)** by Jason Lee draw the window.
-  Brouyon's folder watcher is adapted from gpui-omarchy's.
-- **[Omarchy](https://omarchy.org)** set the look.
+- **[Rune](https://github.com/anomalyco/rune)** by Anomaly draws the window.
+- **[Omarchy](https://omarchy.org)** set the look, and Brouyon's theme loader, corners and
+  folder watcher are adapted from
+  **[gpui-omarchy](https://github.com/huacnlee/gpui-omarchy)** by Jason Lee.
 - **[Flexoki](https://stephango.com/flexoki)** by Steph Ango and
   **[Tokyo Night](https://github.com/tokyo-night/tokyo-night-vscode-theme)** by Enkia colour the
   Light and Dark themes, and on macOS the System theme, which switches between them.
@@ -174,8 +170,9 @@ It runs on macOS too, where it follows the system between light and dark instead
 
 [MIT](LICENSE) © 2026 Pierre Svaert ([314r](https://github.com/314r)). Brouyon also uses the
 components in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), each under its own license.
-The folder watcher in `src/watch.rs` adapts gpui-omarchy's, whose MIT notice is in
-[LICENSES](LICENSES), and `tools/third-party-licenses` adapts Flea's.
+The theme loader, corners and folder watcher in `src/theme.rs` and `src/watch.rs` adapt
+gpui-omarchy's, the vector icons in `src/icons.rs` come from Lucide (both notices are in
+[LICENSES](LICENSES)), and `tools/third-party-licenses` adapts Flea's.
 
 ---
 
@@ -183,6 +180,6 @@ The folder watcher in `src/watch.rs` adapts gpui-omarchy's, whose MIT notice is 
 
 📝 ✍️ 📝
 
-### 💛 Drawn with GPUI, and coloured by your Omarchy theme.
+### 💛 Drawn with Rune, and coloured by your Omarchy theme.
 
 </div>

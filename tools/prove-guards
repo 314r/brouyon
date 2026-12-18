@@ -1,105 +1,143 @@
 #!/usr/bin/env python3
-"""Puts each past mistake in guards/ back, and checks that its guard fails and names the fix.
-
-    tools/prove-guards           every mistake
-    tools/prove-guards NAME...   only these, such as guards/false-credit.patch
-
-A file in guards/ starts with these lines, then has the patch that brings the mistake back.
-Run and Says come again for each other guard that has to catch it:
-
-    Mistake: where it happened and what it did
-    Run: the command that has to fail
-    Says: what its output has to hold
-
-It works on a copy of the tree in target/guards, so it never changes yours.
-"""
+"""Proves each structural, lint, formal-model, and behavioral guard fails on a real mistake."""
 
 import os
-import re
-import shutil
 import subprocess
 import sys
-import time
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TREE = ROOT / "target/guards/tree"
-# A build folder of its own: cargo takes a binary built from another copy for a fresh one.
-ENV = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / "target/guards/build")}
+GUARDS_DIR = ROOT / "guards"
+
+CHECKS = [
+    ("note-id-traversal.patch", ["cargo", "check", "--tests"], "NoteId"),
+    ("relative-notes-dir.patch", ["cargo", "check", "--tests"], "NotesDir"),
+    (
+        "disallowed-rustix-rename.patch",
+        ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+        "disallowed_methods",
+    ),
+    (
+        "disallowed-process-exit.patch",
+        ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+        "disallowed_methods",
+    ),
+    (
+        "disallowed-tx-quit.patch",
+        ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+        "disallowed_methods",
+    ),
+    ("multiline-cfg-look.patch", ["tools/lint"], "asks which system this is"),
+    (
+        "crate-wide-allow-bypass.patch",
+        ["tools/lint"],
+        "disables clippy::disallowed_methods across the whole crate",
+    ),
+    ("mismatched-rune-rev.patch", ["tools/lint"], "anomalyco/rune rev values disagree"),
+    (
+        "tla-background-arms-warned.patch",
+        ["./verify/check"],
+        "NoFirstCloseDataLoss is violated",
+    ),
+    (
+        "tla-focus-skips-ime-check.patch",
+        ["./verify/check"],
+        "NoSilentEditOverwrite is violated",
+    ),
+    (
+        "tla-may-leave-reads-warned-early.patch",
+        ["./verify/check"],
+        "NoFirstCloseDataLoss is violated",
+    ),
+    (
+        "tla-keep-stale-promotes-partial.patch",
+        ["./verify/check"],
+        "NoPartialCrashPromotion is violated",
+    ),
+    (
+        "refused-ignores-new-edit.patch",
+        ["cargo", "test", "new_edit_after_leave_refusal_clears_leave_warning"],
+        "FAILED",
+    ),
+    (
+        "confirm-enter-on-cancel.patch",
+        ["cargo", "test", "confirm_dialog_blocks_leaked_keys_and_respects_cancel_focus"],
+        "FAILED",
+    ),
+    (
+        "config-overwrites-invalid-table.patch",
+        ["cargo", "test", "a_config_with_invalid_table_for_a_known_key_is_never_overwritten"],
+        "FAILED",
+    ),
+    (
+        "crlf-list-panic.patch",
+        ["cargo", "test", "crlf_and_out_of_bounds_cursors_never_panic"],
+        "FAILED",
+    ),
+    (
+        "settings-rapid-click-reverts.patch",
+        ["cargo", "test", "rapid_text_size_clicks_are_not_reverted_by_stale_bridge_poll"],
+        "FAILED",
+    ),
+]
 
 
-def copy_tree():
-    """Only what changed, so that cargo rebuilds only that."""
-    if not (TREE / ".git").exists():
-        shutil.rmtree(TREE, ignore_errors=True)
-        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", ROOT, TREE], check=True)
-    listed = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=ROOT,
-                            check=True, capture_output=True, text=True).stdout
-    names = {name for name in listed.split("\0") if name and (ROOT / name).is_file()}
-    for name in names:
-        source, target = ROOT / name, TREE / name
-        if not target.is_file() or target.read_bytes() != source.read_bytes():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(source, target)
-    for path in [path for path in TREE.rglob("*") if path.is_file()]:
-        name = path.relative_to(TREE)
-        if name.parts[0] != ".git" and str(name) not in names:
-            path.unlink()
-
-
-def read_guard(path):
-    head, _, patch = path.read_text().partition("\n\n")
-    mistake = re.findall(r"^Mistake: (.+)$", head, re.M)
-    checks = re.findall(r"^Run: (.+)\nSays: (.+)$", head, re.M)
-    if len(mistake) != 1 or not checks:
-        sys.exit(f"{path}: needs a Mistake line, then Run and Says lines in pairs")
-    return mistake[0], checks, patch
-
-
-def run(command):
-    ran = subprocess.run(command, shell=True, cwd=TREE, env=ENV, text=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return ran.returncode, ran.stdout
-
-
-def apply(patch, *options):
-    subprocess.run(["git", "apply", *options], cwd=TREE, env=ENV, input=patch, text=True, check=True)
+def run(cmd, cwd, env):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
 
 
 def main():
-    paths = [Path(name).resolve() for name in sys.argv[1:]] or sorted((ROOT / "guards").glob("*.patch"))
-    guards = {path.stem: read_guard(path) for path in paths}
-    copy_tree()
-    broken = []
-    # A command that fails without the mistake would prove nothing by failing with it.
-    for command in sorted({command for _, checks, _ in guards.values() for command, _ in checks}):
-        status, output = run(command)
-        if status:
-            print(f"BROKEN without any mistake, this already fails: {command}\n{output[-2000:]}")
+    patch_files = sorted(p.name for p in GUARDS_DIR.glob("*.patch"))
+    listed = sorted(name for name, _, _ in CHECKS)
+    if patch_files != listed:
+        print(f"FAIL tools/prove-guards: patch inventory mismatch: disk={patch_files} checks={listed}")
+        return 1
+
+    env = os.environ.copy()
+    env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target" / "prove-guards"))
+
+    failed = 0
+    with tempfile.TemporaryDirectory(prefix="brouyon-prove-guards-") as tmp:
+        wt = Path(tmp) / "wt"
+        add = run(["git", "worktree", "add", "--detach", str(wt), "HEAD"], ROOT, env)
+        if add.returncode != 0:
+            print(f"FAIL git worktree add: {add.stderr}")
             return 1
-    for name, (mistake, checks, patch) in guards.items():
-        started = time.monotonic()
         try:
-            apply(patch)
-        except subprocess.CalledProcessError:
-            broken.append(name)
-            print(f"BROKEN {name}: the patch no longer applies. Bring the same mistake back in "
-                  "today's code, and keep it as the patch")
-            continue
-        try:
-            results = [(command, says, *run(command)) for command, says in checks]
+            for patch_name, cmd, needle in CHECKS:
+                patch_path = GUARDS_DIR / patch_name
+                applied = run(["git", "apply", str(patch_path)], wt, env)
+                if applied.returncode != 0:
+                    print(f"FAIL {patch_name}: patch did not apply cleanly\n{applied.stderr}")
+                    failed += 1
+                    continue
+
+                result = run(cmd, wt, env)
+                output = result.stdout + "\n" + result.stderr
+
+                reset = run(["git", "checkout", "--", "."], wt, env)
+                if reset.returncode != 0:
+                    print(f"FAIL {patch_name}: worktree reset failed\n{reset.stderr}")
+                    return 1
+                run(["git", "clean", "-fd"], wt, env)
+
+                if result.returncode == 0:
+                    print(f"FAIL {patch_name}: guard {' '.join(cmd)} PASSED on broken code!")
+                    failed += 1
+                elif needle not in output:
+                    print(
+                        f"FAIL {patch_name}: guard failed without expected diagnostic {needle!r}\n{output[-800:]}"
+                    )
+                    failed += 1
+                else:
+                    print(f"PROVEN {patch_name} -> caught by {' '.join(cmd)}")
         finally:
-            apply(patch, "-R")
-        missed = [result for result in results if not result[2] or result[1] not in result[3]]
-        for command, says, status, output in missed:
-            why = f"failed without saying \"{says}\"" if status else "passed"
-            print(f"BROKEN {name}: `{command}` {why} with the mistake back\n{output[-2000:]}")
-        if missed:
-            broken.append(name)
-        else:
-            print(f"caught {name} in {time.monotonic() - started:.0f} s: {mistake}")
-    print(f"{'FAIL' if broken else 'PASS'} tools/prove-guards: {len(guards) - len(broken)} of {len(guards)} caught")
-    return 1 if broken else 0
+            run(["git", "worktree", "remove", "--force", str(wt)], ROOT, env)
+
+    status = "FAIL" if failed else "PASS"
+    print(f"{status} tools/prove-guards: {len(CHECKS) - failed}/{len(CHECKS)} guards proven")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

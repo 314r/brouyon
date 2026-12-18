@@ -1,0 +1,15 @@
+diff --git i/verify/SaveAndLeave.tla w/verify/SaveAndLeave.tla
+index c32360a..5b0cabb 100644
+--- i/verify/SaveAndLeave.tla
++++ w/verify/SaveAndLeave.tla
+@@ -195,8 +195,8 @@ BackgroundFlush ==
+ \* then calls flush_inner(tx, on_leave = TRUE).
+ ExplicitCloseRequest ==
+     /\ ~closed
+-    /\ LET state0 == IF editor_text # seen_text THEN "Pending" ELSE save_state
+-           was_warned == (state0 = "LeaveWarned")
++    /\ LET was_warned == (save_state = "LeaveWarned")
++           state0 == IF editor_text # seen_text THEN "Pending" ELSE save_state
+            needs_write == (state0 # "Kept") /\ (editor_text # loaded_text)
+        IN
+        /\ seen_text' = editor_text

@@ -1,0 +1,12 @@
+diff --git i/src/config.rs w/src/config.rs
+index 9e45f72..bd0d106 100644
+--- i/src/config.rs
++++ w/src/config.rs
+@@ -197,7 +197,6 @@ impl Config {
+             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+             Err(error) => return Err(error),
+         };
+-        toml::from_str::<FileConfig>(&contents).map_err(|error| invalid(&self.path, error))?;
+         let mut document: DocumentMut = contents
+             .parse()
+             .map_err(|error| invalid(&self.path, error))?;

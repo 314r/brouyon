@@ -1,16 +1,8 @@
-use gpui_kit::base::input::{
-    EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputEditorStyle, InputHighlighter,
-    InputHighlighterFactory, Rope,
-};
-use gpui_kit::{
-    Context, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString, StrikethroughStyle,
-    UnderlineStyle, Window, px,
-};
-use gpui_omarchy::Theme;
+use crate::theme::Theme;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
-use std::{ops::Range, rc::Rc, sync::Arc};
+use rune::{Color, Span};
+use std::ops::Range;
 
-pub const LANGUAGE: &str = "markdown";
 const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH.union(Options::ENABLE_TASKLISTS);
 
 const HEADING: u8 = 1 << 0;
@@ -21,13 +13,22 @@ const LINK: u8 = 1 << 4;
 const QUOTE: u8 = 1 << 5;
 const MARKER: u8 = 1 << 6;
 const STRIKE: u8 = 1 << 7;
-const MARK_NAMES: [&str; 8] = [
-    "heading", "strong", "emphasis", "code", "link", "quote", "marker", "strike",
-];
 
-fn parse(text: &str) -> Vec<(Range<usize>, u8)> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Parsed(Vec<(Range<usize>, u8)>);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decorations {
+    pub spans: Vec<Span>,
+    pub strikes: Vec<(usize, usize, Option<Color>)>,
+}
+
+pub fn analyze(text: &str) -> (Parsed, usize) {
     let mut marks = vec![0u8; text.len()];
+    let mut words = 0;
+    let mut in_word = false;
     for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+        count_word_event(&event, &mut words, &mut in_word);
         let (mark, range) = match event {
             Event::Start(Tag::Heading { .. }) => (HEADING, range),
             Event::Start(Tag::Strong) => (STRONG, range),
@@ -60,7 +61,50 @@ fn parse(text: &str) -> Vec<(Range<usize>, u8)> {
             start = end;
         }
     }
-    runs
+    (Parsed(runs), words + usize::from(in_word))
+}
+
+fn mark_color(marks: u8, theme: &Theme) -> Option<rune::Color> {
+    if marks & (STRIKE | QUOTE | MARKER) != 0 {
+        Some(theme.secondary)
+    } else if marks & LINK != 0 {
+        Some(theme.accent)
+    } else if marks & CODE != 0 {
+        Some(theme.success)
+    } else if marks & HEADING != 0 {
+        Some(theme.accent)
+    } else {
+        None
+    }
+}
+
+pub fn decorations_from(parsed: &Parsed, theme: &Theme) -> Decorations {
+    let mut spans = Vec::with_capacity(parsed.0.len());
+    let mut strikes = Vec::new();
+    for (range, marks) in &parsed.0 {
+        let marks = *marks;
+        let mut span = Span::new(range.start, range.end);
+        let color = mark_color(marks, theme);
+        span.color = color;
+        if marks & (HEADING | STRONG) != 0 {
+            span.weight = Some(700.0);
+        }
+        if marks & EMPHASIS != 0 {
+            span.italic = true;
+        }
+        if marks & LINK != 0 {
+            span.underline = color;
+        }
+        if marks & STRIKE != 0 {
+            strikes.push((range.start, range.end, color));
+        }
+        spans.push(span);
+    }
+    Decorations { spans, strikes }
+}
+
+pub fn decorations(text: &str, theme: &Theme) -> Decorations {
+    decorations_from(&analyze(text).0, theme)
 }
 
 enum Marks {
@@ -159,39 +203,35 @@ pub fn plain_text(text: &str) -> String {
     plain
 }
 
-pub fn word_count(text: &str) -> usize {
-    let mut count = 0;
-    let mut counts = false;
-    for event in Parser::new_ext(text, OPTIONS) {
-        let read = match &event {
-            Event::Text(read) | Event::Code(read) => read.as_ref(),
-            Event::InlineHtml(_)
-            | Event::Start(
-                Tag::Emphasis
-                | Tag::Strong
-                | Tag::Strikethrough
-                | Tag::Link { .. }
-                | Tag::Image { .. },
-            )
-            | Event::End(
-                TagEnd::Emphasis
-                | TagEnd::Strong
-                | TagEnd::Strikethrough
-                | TagEnd::Link
-                | TagEnd::Image,
-            ) => "",
-            _ => " ",
-        };
-        for character in read.chars() {
-            if character.is_whitespace() {
-                count += usize::from(counts);
-                counts = false;
-            } else {
-                counts |= character.is_alphanumeric();
-            }
+fn count_word_event(event: &Event<'_>, count: &mut usize, counts: &mut bool) {
+    let read = match event {
+        Event::Text(read) | Event::Code(read) => read.as_ref(),
+        Event::InlineHtml(_)
+        | Event::Start(
+            Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. },
+        )
+        | Event::End(
+            TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Link
+            | TagEnd::Image,
+        ) => "",
+        _ => " ",
+    };
+    for character in read.chars() {
+        if character.is_whitespace() {
+            *count += usize::from(*counts);
+            *counts = false;
+        } else {
+            *counts |= character.is_alphanumeric();
         }
     }
-    count + usize::from(counts)
+}
+
+#[cfg(test)]
+fn word_count(text: &str) -> usize {
+    analyze(text).1
 }
 
 fn strip(text: &str, piece: Open, edits: &mut Vec<(Range<usize>, String)>) {
@@ -202,7 +242,7 @@ fn strip(text: &str, piece: Open, edits: &mut Vec<(Range<usize>, String)>) {
     } = piece;
     let label = inside.clone().map_or("", |inside| &text[inside]);
     let (before, after) = match inside {
-        Some(inside) => (range.start..inside.start, inside.end..range.end),
+        Some(ref inside) => (range.start..inside.start, inside.end..range.end),
         None => (range.start..range.start, range),
     };
     match marks {
@@ -217,14 +257,32 @@ fn strip(text: &str, piece: Open, edits: &mut Vec<(Range<usize>, String)>) {
             edits.push((after.start..after.start + marks.len(), String::new()));
         }
         Marks::Fences => {
-            edits.push((before, String::new()));
-            let line_end = match &text[after.end..] {
-                _ if after.is_empty() => 0,
-                rest if rest.starts_with("\r\n") => 2,
-                rest if rest.starts_with('\n') => 1,
-                _ => 0,
+            let line_end = if after.is_empty() {
+                0
+            } else {
+                let tail = &text[after.end..];
+                let spaces = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+                match &tail[spaces..] {
+                    rest if rest.starts_with("\r\n") => spaces + 2,
+                    rest if rest.starts_with('\n') => spaces + 1,
+                    _ => 0,
+                }
             };
-            edits.push((after.start..after.end + line_end, String::new()));
+            if inside.is_none() {
+                let line_start = text[..after.start]
+                    .rfind('\n')
+                    .map_or(0, |newline| newline + 1);
+                let prefix = &text[line_start..after.start];
+                let delete_start = if prefix.bytes().all(|b| matches!(b, b' ' | b'\t' | b'>')) {
+                    line_start
+                } else {
+                    after.start
+                };
+                edits.push((delete_start..after.end + line_end, String::new()));
+            } else {
+                edits.push((before, String::new()));
+                edits.push((after.start..after.end + line_end, String::new()));
+            }
         }
         Marks::Link(address) => {
             let address = match address {
@@ -238,255 +296,120 @@ fn strip(text: &str, piece: Open, edits: &mut Vec<(Range<usize>, String)>) {
     }
 }
 
-#[derive(Default)]
-struct MarkdownHighlighter {
-    runs: Vec<(Range<usize>, u8)>,
-}
-
-impl InputHighlighter for MarkdownHighlighter {
-    fn language(&self) -> SharedString {
-        LANGUAGE.into()
-    }
-
-    fn update(
-        &mut self,
-        _edit: Option<InputEdit>,
-        text: &Rope,
-        _folding: bool,
-        _window: &mut Window,
-        _cx: &mut Context<EditorState>,
-    ) {
-        self.runs = parse(&text.to_string());
-    }
-
-    fn styles(
-        &self,
-        range: &Range<usize>,
-        resolver: &dyn HighlightStyleResolver,
-    ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let mut styles = Vec::new();
-        if range.is_empty() {
-            return styles;
-        }
-        let mut position = range.start;
-        let first = self.runs.partition_point(|(run, _)| run.end <= range.start);
-        for (run, marks) in &self.runs[first..] {
-            if run.start >= range.end {
-                break;
-            }
-            let start = run.start.max(position);
-            if start > position {
-                styles.push((position..start, HighlightStyle::default()));
-            }
-            let end = run.end.min(range.end);
-            styles.push((start..end, combined_style(*marks, resolver)));
-            position = end;
-        }
-        if position < range.end {
-            styles.push((position..range.end, HighlightStyle::default()));
-        }
-        styles
-    }
-
-    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
-        Vec::new()
-    }
-}
-
-fn combined_style(marks: u8, resolver: &dyn HighlightStyleResolver) -> HighlightStyle {
-    MARK_NAMES
-        .iter()
-        .enumerate()
-        .filter(|(bit, _)| marks & (1 << bit) != 0)
-        .filter_map(|(_, name)| resolver.style(name))
-        .fold(HighlightStyle::default(), HighlightStyle::highlight)
-}
-
-pub fn highlighter_factory() -> InputHighlighterFactory {
-    Rc::new(|_| Some(Box::new(MarkdownHighlighter::default())))
-}
-
-struct MarkdownStyles {
-    accent: Hsla,
-    secondary: Hsla,
-    code: Hsla,
-}
-
-impl HighlightStyleResolver for MarkdownStyles {
-    fn style(&self, name: &str) -> Option<HighlightStyle> {
-        let colored = |color| HighlightStyle {
-            color: Some(color),
-            ..Default::default()
-        };
-        Some(match name {
-            "heading" => HighlightStyle {
-                font_weight: Some(FontWeight::BOLD),
-                ..colored(self.accent)
-            },
-            "strong" => HighlightStyle {
-                font_weight: Some(FontWeight::BOLD),
-                ..Default::default()
-            },
-            "emphasis" => HighlightStyle {
-                font_style: Some(FontStyle::Italic),
-                ..Default::default()
-            },
-            "code" => colored(self.code),
-            "link" => HighlightStyle {
-                underline: Some(UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(self.accent),
-                    wavy: false,
-                }),
-                ..colored(self.accent)
-            },
-            "quote" | "marker" => colored(self.secondary),
-            "strike" => HighlightStyle {
-                strikethrough: Some(StrikethroughStyle {
-                    thickness: px(1.),
-                    color: Some(self.secondary),
-                }),
-                ..colored(self.secondary)
-            },
-            _ => return None,
-        })
-    }
-}
-
-pub fn editor_style(theme: &Theme) -> InputEditorStyle {
-    InputEditorStyle {
-        highlight_styles: Arc::new(MarkdownStyles {
-            accent: theme.accent,
-            secondary: theme.secondary,
-            code: theme.success,
-        }),
-        ..theme.input_style()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext, TestAppContext, VisualTestContext};
 
-    fn highlighter(text: &str, cx: &mut VisualTestContext) -> Box<dyn InputHighlighter> {
-        let mut highlighter = highlighter_factory()(LANGUAGE).unwrap();
-        cx.update(|window, cx| {
-            let editor = cx.new(|cx| EditorState::new(window, cx));
-            editor.update(cx, |_, cx| {
-                highlighter.update(None, &Rope::from(text), false, window, cx);
-            });
-        });
-        highlighter
-    }
-
-    fn styles(
-        highlighter: &dyn InputHighlighter,
-        range: &Range<usize>,
-    ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let editor = editor_style(&Theme::tokyo_night());
-        highlighter.styles(range, &*editor.highlight_styles)
-    }
-
-    fn styled<'a>(text: &'a str, cx: &mut VisualTestContext) -> Vec<(&'a str, HighlightStyle)> {
-        styles(&*highlighter(text, cx), &(0..text.len()))
-            .into_iter()
-            .map(|(range, style)| (&text[range], style))
-            .collect()
-    }
-
-    fn colored(color: Hsla) -> HighlightStyle {
-        HighlightStyle {
-            color: Some(color),
-            ..Default::default()
-        }
-    }
-
-    #[gpui_kit::test]
-    fn recognizes_the_common_markdown_elements(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+    #[test]
+    fn recognizes_the_common_markdown_elements() {
         let t = Theme::tokyo_night();
-        let plain = HighlightStyle::default();
-        let bold = HighlightStyle {
-            font_weight: Some(FontWeight::BOLD),
-            ..plain
-        };
-        let italic = HighlightStyle {
-            font_style: Some(FontStyle::Italic),
-            ..plain
-        };
-        let heading = bold.highlight(colored(t.accent));
-        let struck = HighlightStyle {
-            strikethrough: Some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(t.secondary),
-            }),
-            ..colored(t.secondary)
-        };
-        let link = HighlightStyle {
-            underline: Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(t.accent),
-                wavy: false,
-            }),
-            ..colored(t.accent)
-        };
-        for (piece, style) in [
-            ("# Title\n", heading),
-            ("```\ncode\n```", colored(t.success)),
-            ("[a](http://b)", link),
-            ("> quote\n", colored(t.secondary)),
-            ("---\n", colored(t.secondary)),
-            ("just some words\n", plain),
-        ] {
-            assert_eq!(styled(piece, cx), [(piece, style)]);
-        }
-        for (piece, style) in [
-            ("**b**", bold),
-            ("*b*", italic),
-            ("~~b~~", struck),
-            ("`b`", colored(t.success)),
-        ] {
-            let text = format!("a {piece} c");
-            let expected = [("a ", plain), (piece, style), (" c", plain)];
-            assert_eq!(styled(&text, cx), expected);
-        }
-        assert!(styled("", cx).is_empty());
+        let d = decorations("# Title\n", &t);
+        assert_eq!(d.spans.len(), 1);
+        assert_eq!(d.spans[0].weight, Some(700.0));
+        assert_eq!(d.spans[0].color, Some(t.accent));
+
+        let d = decorations("```\ncode\n```", &t);
+        assert_eq!(d.spans.len(), 1);
+        assert_eq!(d.spans[0].color, Some(t.success));
+
+        let d = decorations("[a](http://b)", &t);
+        assert_eq!(d.spans.len(), 1);
+        assert_eq!(d.spans[0].color, Some(t.accent));
+        assert_eq!(d.spans[0].underline, Some(t.accent));
+
+        let d = decorations("> quote\n", &t);
+        assert_eq!(d.spans[0].color, Some(t.secondary));
+
+        let d = decorations("a ~~b~~ c", &t);
+        assert_eq!(d.spans.len(), 1);
+        assert_eq!(d.spans[0].color, Some(t.secondary));
+        assert_eq!(d.strikes, [(2, 7, Some(t.secondary))]);
+
+        let d = decorations("just some words\n", &t);
+        assert!(d.spans.is_empty());
+        assert!(d.strikes.is_empty());
     }
 
-    #[gpui_kit::test]
-    fn only_the_bullet_of_a_list_item_is_a_marker(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        let marker = colored(Theme::tokyo_night().secondary);
-        for (text, markers) in [
+    #[test]
+    fn only_the_bullet_of_a_list_item_is_a_marker() {
+        let t = Theme::tokyo_night();
+        for (text, expected) in [
             ("- one\n- two\n", vec!["-", "-"]),
             ("1. one\n", vec!["1."]),
             ("- [x] done\n", vec!["-", "[x]"]),
         ] {
-            let mut pieces = styled(text, cx);
-            pieces.retain(|(_, style)| *style != HighlightStyle::default());
-            let expected: Vec<_> = markers.into_iter().map(|piece| (piece, marker)).collect();
+            let d = decorations(text, &t);
+            let pieces: Vec<_> = d
+                .spans
+                .iter()
+                .map(|s| &text[s.start as usize..s.end as usize])
+                .collect();
             assert_eq!(pieces, expected);
+            assert!(d.spans.iter().all(|s| s.color == Some(t.secondary)));
         }
     }
 
-    #[gpui_kit::test]
-    fn nested_marks_combine(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        let bold = HighlightStyle {
-            font_weight: Some(FontWeight::BOLD),
-            ..Default::default()
-        };
-        let heading = bold.highlight(colored(Theme::tokyo_night().accent));
-        let italic = |style| HighlightStyle {
-            font_style: Some(FontStyle::Italic),
-            ..style
-        };
-        let mut shown = |text, style| styled(text, cx).iter().any(|piece| piece.1 == style);
-        assert!(shown("***both***", italic(bold)));
-        assert!(shown("# a *b*\n", italic(heading)));
-        let in_heading = styled("# a **b**\n", cx);
-        assert!(in_heading.iter().all(|piece| piece.1 == heading));
+    #[test]
+    fn nested_marks_combine() {
+        let t = Theme::tokyo_night();
+        let d = decorations("***both***", &t);
+        assert!(d.spans.iter().any(|s| s.weight == Some(700.0) && s.italic));
+
+        let d = decorations("# a *b*\n", &t);
+        assert!(
+            d.spans
+                .iter()
+                .any(|s| s.weight == Some(700.0) && s.italic && s.color == Some(t.accent))
+        );
+    }
+
+    #[test]
+    fn decorations_are_ordered_non_overlapping_and_on_char_boundaries() {
+        let t = Theme::tokyo_night();
+        for text in [
+            "",
+            "plain",
+            "# Héading é\n\nwörd **grâs** *ital* `còde` ~~bàr~~\n",
+            "- à\n- [x] é\n\n> çitation\n\n[lïen](http://x)\n",
+            "```\nnever closed é\nstill code",
+            "***\n**unterminated *nest\n`open\n",
+            "日本語 **太字** テキスト\n\n# 見出し\n",
+        ] {
+            let d = decorations(text, &t);
+            let mut prev = 0usize;
+            for span in &d.spans {
+                let (s, e) = (span.start as usize, span.end as usize);
+                assert!(s >= prev && e > s && e <= text.len());
+                assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
+                prev = e;
+            }
+            for &(s, e, _) in &d.strikes {
+                assert!(e > s && e <= text.len());
+                assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_fenced_block_in_quote_or_list_preserves_structure() {
+        assert_eq!(plain_text("> ```\n> ```\n> after\n"), "> after\n");
+        assert_eq!(plain_text("- a\n  ```\n  ```\n- b\n"), "- a\n- b\n");
+    }
+
+    #[test]
+    fn link_underline_matches_overridden_quote_or_strike_color() {
+        let t = Theme::tokyo_night();
+        for sample in [
+            "> [link](https://example.com)",
+            "~~[link](https://example.com)~~",
+        ] {
+            let d = decorations(sample, &t);
+            let underlined: Vec<_> = d.spans.iter().filter(|s| s.underline.is_some()).collect();
+            assert!(!underlined.is_empty());
+            for span in underlined {
+                assert_eq!(span.underline, span.color, "for {sample}");
+            }
+        }
     }
 
     #[test]
@@ -647,41 +570,5 @@ mod tests {
         assert_eq!(word_count("AT&amp;T and a\\*b"), 3);
         assert_eq!(word_count("**bold** *italic*"), 2);
         assert_eq!(word_count("end of one\n**start** of the next"), 7);
-    }
-
-    #[gpui_kit::test]
-    fn styles_fully_cover_any_range_in_order(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        for text in [
-            "",
-            "plain",
-            "# Héading é\n\nwörd **grâs** *ital* `còde` ~~bàr~~\n",
-            "- à\n- [x] é\n\n> çitation\n\n[lïen](http://x)\n",
-            "```\nnever closed é\nstill code",
-            "***\n**unterminated *nest\n`open\n",
-            "日本語 **太字** テキスト\n\n# 見出し\n",
-        ] {
-            let highlighter = highlighter(text, cx);
-            let boundaries: Vec<_> = text
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain([text.len()])
-                .collect();
-            for &start in &boundaries {
-                for &end in boundaries.iter().filter(|&&end| end >= start) {
-                    let range = start..end;
-                    let styles = styles(&*highlighter, &range);
-                    let mut position = start;
-                    for (run, _) in &styles {
-                        assert_eq!(run.start, position, "gap or overlap in {text:?} {range:?}");
-                        assert!(run.end > run.start, "empty run in {text:?} {range:?}");
-                        assert!(text.is_char_boundary(run.start), "{text:?} {run:?}");
-                        assert!(text.is_char_boundary(run.end), "{text:?} {run:?}");
-                        position = run.end;
-                    }
-                    assert_eq!(position, end, "incomplete cover in {text:?} {range:?}");
-                }
-            }
-        }
     }
 }

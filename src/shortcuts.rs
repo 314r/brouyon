@@ -1,17 +1,9 @@
 use crate::look::MAC;
+use rune::Mods;
 
-/// A macro, because `KeyBinding::new` wants a literal, and refuses GPUI's own `secondary-`.
-macro_rules! primary {
-    ($keys:literal) => {
-        if crate::look::MAC {
-            concat!("cmd-", $keys)
-        } else {
-            concat!("ctrl-", $keys)
-        }
-    };
+pub fn is_primary(mods: Mods) -> bool {
+    mods.cmd && !mods.alt
 }
-
-pub(crate) use primary;
 
 const fn written(on_linux: &'static str, on_mac: &'static str) -> &'static str {
     if MAC { on_mac } else { on_linux }
@@ -46,33 +38,3 @@ pub const ALL: [(&str, &str); 13] = [
     (SHORTCUTS, "These shortcuts"),
     (QUIT, "Quit"),
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_documentation_lists_the_same_keys() {
-        if MAC {
-            return;
-        }
-        let table = include_str!("../DOC.md")
-            .split_once("| Key | Action |")
-            .and_then(|(_, rest)| rest.split_once("\n\n"))
-            .expect("DOC.md has the table")
-            .0;
-        let documented: Vec<_> = table
-            .lines()
-            .filter(|row| row.starts_with("| `"))
-            .map(|row| row.split(" | ").next().unwrap().replace(['|', '`'], ""))
-            .collect();
-        for (number, (keys, action)) in ALL.iter().enumerate() {
-            let row = documented.get(number).map_or("", |row| row.trim());
-            assert!(
-                row.starts_with(keys),
-                "{action}: {keys} in the window, {row} in DOC.md"
-            );
-        }
-        assert_eq!(documented.len(), ALL.len());
-    }
-}

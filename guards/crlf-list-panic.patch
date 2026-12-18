@@ -1,0 +1,14 @@
+diff --git i/src/lists.rs w/src/lists.rs
+index 6ef4a30..8497e83 100644
+--- i/src/lists.rs
++++ w/src/lists.rs
+@@ -173,8 +173,7 @@ pub fn after_enter(text: &str, cursor: usize) -> Option<Edit> {
+         return None;
+     }
+     let item = item(above)?;
+-    let offset = (cursor - new_start).min(rest.len());
+-    let rest = rest.get(offset..).unwrap_or("");
++    let rest = &rest[cursor - new_start..];
+     if item.content.trim().is_empty() && rest.trim().is_empty() {
+         let outer = parent(text, above_start, item.indent);
+         return Some(Edit {

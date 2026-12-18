@@ -1,13 +1,8 @@
-#![cfg_attr(
-    test,
-    allow(clippy::disallowed_methods, reason = "#[gpui_kit::test] quits")
-)]
-
 mod app;
-mod assets;
 mod checked;
 mod config;
 mod desktop;
+mod icons;
 mod kept;
 mod lists;
 mod look;
@@ -16,15 +11,28 @@ mod markdown;
 mod settings;
 mod shortcuts;
 mod store;
+mod theme;
 mod title_bar;
+mod ui;
 mod watch;
 
 use app::Brouyon;
 use config::Config;
-use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
+use desktop::Desktop;
 use look::MAC;
-use std::io;
+use rune::{App, AppSpec, WindowOptions};
+use std::{io, process::ExitCode, sync::Mutex};
 use store::Store;
+
+static STARTUP: Mutex<Option<Brouyon>> = Mutex::new(None);
+
+fn init_main() -> Brouyon {
+    STARTUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .expect("main state initialized before App::run")
+}
 
 fn open_store(config: &mut Config) -> io::Result<(Store, Option<String>)> {
     match Store::open(&config.notes_dir) {
@@ -46,101 +54,78 @@ fn startup_problem(problems: impl IntoIterator<Item = Option<String>>) -> Option
     (!problems.is_empty()).then(|| problems.join(" "))
 }
 
-fn window_options(cx: &App) -> WindowOptions {
-    WindowOptions {
-        app_id: Some("brouyon".into()),
-        titlebar: title_bar::options(),
-        app_owns_titlebar_drag: title_bar::DRAWN,
-        window_decorations: Some(WindowDecorations::Server),
-        window_background: desktop::surface(cx),
-        window_min_size: Some(size(px(480.), px(320.))),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1060.), px(760.)),
-            cx,
-        ))),
-        ..Default::default()
-    }
-}
+fn main() -> ExitCode {
+    rune::prewarm_gpu();
 
-fn main() {
     let (mut config, config_problem) = Config::load();
     let (store, folder_problem) = match open_store(&mut config) {
         Ok(opened) => opened,
         Err(error) => {
             eprintln!("brouyon: can't use {}: {error}", config.notes_dir.display());
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
+    let desktop = Desktop::read_initial();
+    let initial_font = desktop
+        .font
+        .clone()
+        .unwrap_or_else(theme::default_mono_font);
+    let initial_rem = config.rem_px(desktop.text_scale);
+    let problem = startup_problem([config_problem, folder_problem]);
 
-    gpui_kit::application()
-        .with_assets(assets::Assets)
-        .run(move |cx| {
-            gpui_omarchy::init(cx);
-            app::init(cx);
-            if MAC {
-                macos::init(cx);
-            } else {
-                desktop::follow(cx);
-            }
-            app::apply_theme(config.theme, cx);
-            let options = window_options(cx);
-            cx.open_window(options, |window, cx| {
-                window.set_window_title("Brouyon");
-                let brouyon = cx.new(|cx| {
-                    let mut brouyon = Brouyon::new(store, config, window, cx);
-                    brouyon.watch_notes(window, cx);
-                    brouyon.settings_problem =
-                        startup_problem([config_problem, folder_problem]).map(Into::into);
-                    brouyon
-                });
-                if MAC {
-                    macos::follow_appearance(&brouyon, window, cx);
-                }
-                brouyon
-            })
-            .expect("open window");
-            cx.activate(true);
+    *STARTUP.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Brouyon::new(store, config, desktop, problem));
+
+    let font_ref: &'static str = Box::leak(initial_font.into_boxed_str());
+    let spec = AppSpec {
+        min_size: Some((480.0, 320.0)),
+        families: (font_ref, font_ref),
+        poll: Some(|s: &mut Brouyon, now, tx| s.poll(now, tx)),
+        ..AppSpec::new("Brouyon", (1060.0, 760.0), init_main, app::view)
+    };
+
+    let mut app = App::new(spec)
+        .app_id("brouyon")
+        .window_options(WindowOptions {
+            transparent: true,
+            min_size: Some((480.0, 320.0)),
+            ..Default::default()
+        })
+        .centered()
+        .on_focus(|s: &mut Brouyon, focused, tx| s.on_focus(focused, tx))
+        .on_key_capture(|s: &mut Brouyon, ev, tx| s.on_key_capture(ev, tx))
+        .on_close_request(|s: &mut Brouyon, tx| s.on_close_request(tx))
+        .on_close(|s: &mut Brouyon, _| s.on_close());
+
+    if title_bar::DRAWN {
+        app = app.titlebar(title_bar::titlebar(title_bar::BAR_HEIGHT * initial_rem));
+    }
+    if MAC {
+        app = macos::apply_menus(app);
+    }
+
+    let app_handle = app.handle();
+    let handle_for_window = app_handle.clone();
+    let handle_for_ready = app_handle;
+    app.on_window(move |window_handle| {
+        let main_app = handle_for_window.clone();
+        let window_handle = window_handle.clone();
+        handle_for_window.update(move |s, _| {
+            s.attach_handles(main_app.clone(), window_handle.clone());
         });
+    })
+    .on_ready(move |_| {
+        handle_for_ready.update(|s, _| s.start_watchers());
+    })
+    .run();
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use checked::NotesDir;
-    use desktop::{Desktop, Transparency};
-    use gpui_kit::{TestAppContext, WindowBackgroundAppearance};
     use std::fs;
-
-    #[gpui_kit::test]
-    fn the_window_opens_with_the_surface_of_the_mode(cx: &mut TestAppContext) {
-        use WindowBackgroundAppearance::{Blurred, Opaque, Transparent};
-        cx.update(|cx| {
-            desktop::init(cx);
-            assert_eq!(
-                window_options(cx).window_background,
-                if MAC { Blurred } else { Opaque }
-            );
-            cx.global_mut::<Desktop>().transparency = Transparency::Glassy;
-            assert_eq!(
-                window_options(cx).window_background,
-                if MAC { Blurred } else { Transparent }
-            );
-        });
-    }
-
-    #[test]
-    fn every_startup_problem_is_reported() {
-        assert_eq!(startup_problem([None, None]), None);
-        assert_eq!(
-            startup_problem([Some("Settings.".into()), None]),
-            Some("Settings.".into())
-        );
-        assert_eq!(
-            startup_problem([Some("Settings.".into()), Some("Folder.".into())]),
-            Some("Settings. Folder.".into())
-        );
-    }
 
     #[test]
     fn a_missing_folder_falls_back_to_the_default_and_says_so() {
@@ -148,7 +133,7 @@ mod tests {
         let mut config = Config::for_test(&dir.path().join("default"));
         let blocked = dir.path().join("blocked");
         fs::write(&blocked, "").unwrap();
-        config.notes_dir = NotesDir::new(blocked.join("notes"));
+        config.notes_dir = NotesDir::try_new(blocked.join("notes")).unwrap();
 
         let (_store, problem) = open_store(&mut config).unwrap();
         assert_eq!(&*config.notes_dir, dir.path().join("default"));

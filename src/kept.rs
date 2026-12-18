@@ -1,4 +1,4 @@
-use gpui_kit::{App, Window};
+use rune::{CloseResponse, Tx, WindowHandle};
 
 #[derive(Default)]
 pub struct SaveState(State);
@@ -8,22 +8,18 @@ enum State {
     #[default]
     Kept,
     Pending,
-    Refused,
+    LeaveWarned,
 }
 
-/// The text is in its file, or there is none to keep.
 #[must_use]
 pub struct Kept(());
 
-/// The text couldn't be saved, and the window had already said so.
 #[must_use]
 pub struct Warned(());
 
 impl SaveState {
     pub fn changed(&mut self) {
-        if self.0 == State::Kept {
-            self.0 = State::Pending;
-        }
+        self.0 = State::Pending;
     }
 
     pub fn saved(&mut self) -> Kept {
@@ -31,8 +27,12 @@ impl SaveState {
         Kept(())
     }
 
-    pub fn refused(&mut self) {
-        self.0 = State::Refused;
+    pub fn background_refused(&mut self) {
+        self.0 = State::Pending;
+    }
+
+    pub fn leave_refused(&mut self) {
+        self.0 = State::LeaveWarned;
     }
 
     pub fn kept(&self) -> Option<Kept> {
@@ -40,7 +40,7 @@ impl SaveState {
     }
 
     pub fn warned(&self) -> Option<Warned> {
-        (self.0 == State::Refused).then_some(Warned(()))
+        (self.0 == State::LeaveWarned).then_some(Warned(()))
     }
 }
 
@@ -61,24 +61,52 @@ impl Warned {
 
 impl MayLeave {
     #[expect(clippy::disallowed_methods, reason = "the text may go")]
-    pub fn quit(self, cx: &App) {
-        cx.quit();
+    pub fn quit(self, tx: &mut Tx) {
+        tx.quit();
     }
 
     #[expect(clippy::disallowed_methods, reason = "the text may go")]
-    pub fn close(self, window: &mut Window) {
-        window.remove_window();
+    pub fn close(self, tx: &mut Tx) {
+        tx.close_window();
+    }
+
+    pub fn allow_close(self) -> CloseResponse {
+        CloseResponse::Close
     }
 }
 
 #[expect(clippy::disallowed_methods, reason = "there is no text")]
-pub fn quit_without_windows(cx: &App) {
-    if cx.windows().is_empty() {
-        cx.quit();
-    }
+pub fn close_textless(tx: &mut Tx) {
+    tx.close_window();
 }
 
 #[expect(clippy::disallowed_methods, reason = "there is no text")]
-pub fn close_textless(window: &mut Window) {
-    window.remove_window();
+pub fn close_textless_handle(handle: &WindowHandle) {
+    handle.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_failure_never_arms_leave_warning() {
+        let mut state = SaveState::default();
+        state.changed();
+        state.background_refused();
+        assert!(state.kept().is_none());
+        assert!(state.warned().is_none());
+    }
+
+    #[test]
+    fn new_edit_after_leave_refusal_clears_leave_warning() {
+        let mut state = SaveState::default();
+        state.changed();
+        state.leave_refused();
+        assert!(state.warned().is_some());
+
+        state.changed();
+        assert!(state.warned().is_none());
+        assert!(state.kept().is_none());
+    }
 }

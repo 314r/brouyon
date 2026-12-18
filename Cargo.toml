@@ -1,6 +1,6 @@
 [package]
 name = "brouyon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Quick-capture markdown notes for Omarchy"
 license = "MIT"
@@ -12,46 +12,59 @@ repository = "https://github.com/314r/brouyon"
 mac-look = []
 
 [dependencies]
-# Pinned to a fork's commit until huacnlee/gpui-omarchy#24, which rounds corners
-# like Hyprland's windows, is merged; then back to upstream. No release built on
-# gpui-kit 0.9 has reached crates.io yet: 0.2.1 requires gpui-kit 0.7, and the two
-# versions must match.
-gpui-omarchy = { git = "https://github.com/314r/gpui-omarchy", rev = "efeb5bea07bee8d869e20d3411c66a9974c5d1c2" }
-gpui-kit = { version = "0.9.0", default-features = false, features = ["assets"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb", default-features = false, features = [
+    "accessibility",
+    "dbus",
+    "embedded-fonts",
+    "metal-backend",
+    "native-file-dialog",
+    "png",
+    "svg",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "x11",
+] }
 pulldown-cmark = { version = "0.13", default-features = false }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 toml_edit = "0.22"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 notify = "7"
 async-channel = "2"
 
-# Already built for GPUI's own Mac platform, so this only reads the system's colours.
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSColor", "NSColorSpace", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
-raw-window-handle = "0.6"
-
 [dev-dependencies]
 tempfile = "3"
-gpui-kit = { version = "0.9.0", default-features = false, features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-[profile.dev]
-debug = "limited"
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
 
-# Half the size of a default release build, 18 MB instead of 37, at about the same speed.
-# Aborting on a panic costs little here: nothing in GPUI recovers from one, and saves are
-# atomic, so a crash can only lose the last moments of typing.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 2
+
+# Compact release binary; saves are atomic so aborting on panic can only lose the last moments of typing.
 [profile.release]
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# gpui-pre-macros leaves a helper ungated in release builds while its module is
-# gated on debug_assertions. Profiles only apply from the top-level crate, so
-# this has to be repeated from gpui-omarchy's manifest.
-[profile.release.package.gpui-pre-macros]
-debug-assertions = true

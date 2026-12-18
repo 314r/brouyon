@@ -5,16 +5,31 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 /// Adapted from gpui-omarchy's palette watcher, which is private to that crate.
 pub struct FolderWatcher {
     watcher: RecommendedWatcher,
+    sender: async_channel::Sender<()>,
     changes: async_channel::Receiver<()>,
     folders: Vec<PathBuf>,
     armed: BTreeMap<PathBuf, Identity>,
     parents: bool,
+}
+
+pub struct WatchStop(async_channel::Sender<()>);
+
+impl WatchStop {
+    pub fn stop(&self) {
+        self.0.close();
+    }
+}
+
+impl Drop for WatchStop {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// A folder can be deleted and recreated at the same path before its events are read,
@@ -29,13 +44,15 @@ impl FolderWatcher {
     /// their parent can be a whole synced folder, which a Mac reports on in full.
     pub fn new(folders: Vec<PathBuf>, parents: bool) -> notify::Result<Self> {
         let (sender, changes) = async_channel::bounded(1);
+        let notify_sender = sender.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if !matches!(&event, Ok(event) if is_noise(event)) {
-                let _ = sender.try_send(());
+                let _ = notify_sender.try_send(());
             }
         })?;
         let mut watcher = Self {
             watcher,
+            sender,
             changes,
             folders,
             armed: BTreeMap::new(),
@@ -45,8 +62,24 @@ impl FolderWatcher {
         Ok(watcher)
     }
 
-    /// Returns once a change has settled and the folders are watched as they are by then,
-    /// so that nothing read afterwards changes unseen.
+    pub fn stop_handle(&self) -> WatchStop {
+        WatchStop(self.sender.clone())
+    }
+
+    pub fn recv_settled(&mut self, settle: Duration) -> bool {
+        if self.changes.is_closed() || self.changes.recv_blocking().is_err() {
+            return false;
+        }
+        std::thread::sleep(settle);
+        while self.changes.try_recv().is_ok() {}
+        if self.changes.is_closed() {
+            return false;
+        }
+        self.arm();
+        true
+    }
+
+    #[cfg(test)]
     pub async fn changed<Settled: Future>(&mut self, settle: impl FnOnce() -> Settled) {
         let _ = self.changes.recv().await;
         settle().await;
@@ -166,7 +199,7 @@ mod tests {
     fn notes() -> (tempfile::TempDir, Store, PathBuf) {
         let outside = tempfile::tempdir().unwrap();
         let dir = outside.path().join("notes");
-        let store = Store::open(&NotesDir::new(&dir)).unwrap();
+        let store = Store::open(&NotesDir::try_new(&dir).unwrap()).unwrap();
         (outside, store, dir)
     }
 
@@ -184,6 +217,10 @@ mod tests {
         fs::write(&arriving, "from another device").unwrap();
         let (_watcher, events) = watch(&store);
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test simulates external atomic rename"
+        )]
         fs::rename(&arriving, dir.join("note.md")).unwrap();
         wait_for_event(&events);
     }
@@ -206,6 +243,10 @@ mod tests {
         fs::write(&temporary, "being saved").unwrap();
         nothing_arrives(&events);
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test simulates external atomic rename"
+        )]
         fs::rename(&temporary, dir.join("note.md")).unwrap();
         wait_for_event(&events);
     }
@@ -230,5 +271,15 @@ mod tests {
 
         store.list().unwrap();
         nothing_arrives(&events);
+    }
+
+    #[test]
+    fn dropping_stop_handle_unblocks_recv_settled() {
+        let (_outside, store, _dir) = notes();
+        let mut watcher = FolderWatcher::new(store.folders(), false).unwrap();
+        let stop = watcher.stop_handle();
+        let handle = std::thread::spawn(move || watcher.recv_settled(Duration::from_millis(20)));
+        drop(stop);
+        assert!(!handle.join().unwrap());
     }
 }

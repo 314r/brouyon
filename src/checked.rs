@@ -1,6 +1,6 @@
 use std::{
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -12,7 +12,7 @@ impl IdleDelay {
     pub const MAX: Self = Self(Duration::from_secs(365 * 24 * 60 * 60));
 
     pub fn from_minutes(minutes: f64) -> Option<Self> {
-        (minutes > 0.).then(|| {
+        (minutes.is_finite() && minutes > 0.).then(|| {
             Duration::try_from_secs_f64(minutes * 60.)
                 .map_or(Self::MAX, Self)
                 .clamp(Self::MIN, Self::MAX)
@@ -60,8 +60,11 @@ impl Default for TextPercent {
 pub struct TextScale(f32);
 
 impl TextScale {
+    pub const MIN: f32 = 0.25;
+    pub const MAX: f32 = 4.0;
+
     pub fn new(scale: f32) -> Option<Self> {
-        (scale > 0. && scale.is_finite()).then_some(Self(scale))
+        (scale.is_finite() && (Self::MIN..=Self::MAX).contains(&scale)).then_some(Self(scale))
     }
 
     pub fn get(self) -> f32 {
@@ -79,8 +82,20 @@ impl Default for TextScale {
 pub struct NotesDir(PathBuf);
 
 impl NotesDir {
-    pub fn new(dir: impl AsRef<Path>) -> Self {
-        Self(Path::new("/").join(dir))
+    pub fn try_new(dir: impl AsRef<Path>) -> Option<Self> {
+        let path = dir.as_ref();
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut has_normal = false;
+        for component in path.components() {
+            match component {
+                Component::ParentDir => return None,
+                Component::Normal(_) => has_normal = true,
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+        has_normal.then(|| Self(path.to_path_buf()))
     }
 }
 
@@ -97,10 +112,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_notes_folder_is_never_relative() {
-        for dir in ["", "~", "Notes", "../Notes"] {
-            assert!(NotesDir::new(dir).is_absolute(), "{dir}");
+    fn notes_dir_rejects_relative_root_and_parent_traversal() {
+        for dir in ["", "~", "Notes", "../Notes", "/", "/srv/../etc"] {
+            assert!(NotesDir::try_new(dir).is_none(), "{dir}");
         }
-        assert_eq!(&*NotesDir::new("/srv/notes"), Path::new("/srv/notes"));
+        assert_eq!(
+            &*NotesDir::try_new("/srv/notes").unwrap(),
+            Path::new("/srv/notes")
+        );
+    }
+
+    #[test]
+    fn idle_delay_rejects_non_finite_and_non_positive() {
+        assert_eq!(IdleDelay::from_minutes(f64::INFINITY), None);
+        assert_eq!(IdleDelay::from_minutes(f64::NEG_INFINITY), None);
+        assert_eq!(IdleDelay::from_minutes(f64::NAN), None);
+        assert_eq!(IdleDelay::from_minutes(0.0), None);
+        assert_eq!(IdleDelay::from_minutes(-5.0), None);
+    }
+
+    #[test]
+    fn text_scale_rejects_out_of_bounds_values() {
+        assert_eq!(TextScale::new(0.0), None);
+        assert_eq!(TextScale::new(1e-30), None);
+        assert_eq!(TextScale::new(1e30), None);
+        assert_eq!(TextScale::new(f32::INFINITY), None);
+        assert_eq!(TextScale::new(f32::NAN), None);
+        assert_eq!(TextScale::new(1.5).map(TextScale::get), Some(1.5));
     }
 }

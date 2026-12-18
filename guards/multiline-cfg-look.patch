@@ -1,0 +1,12 @@
+diff --git i/src/app.rs w/src/app.rs
+index 5bfe62e..a37b924 100644
+--- i/src/app.rs
++++ w/src/app.rs
+@@ -1,3 +1,7 @@
++#[cfg(
++    target_os = "macos"
++)]
++const _BAD: bool = true;
+ use crate::{
+     checked::{IdleDelay, NotesDir, TextPercent},
+     config::{Config, CopyFormat, ThemeMode},
