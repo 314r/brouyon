@@ -13,12 +13,12 @@ This skill checks the concurrent save, external-sync, crash-recovery, and window
 - [src/app.rs](../../../src/app.rs): `check_editor_changed`, `flush`, `flush_inner`, `may_leave`, `on_focus`, `sync_with_disk`, `refresh_open_note`, `on_close_request`.
 - [src/store.rs](../../../src/store.rs): `Store::save`, `Staged::write`, `Staged::put`, `Taken`, `keep_stale`.
 
-Last confirmed in sync at commit: `c69d896`
+Last confirmed in sync at commit: `4a7aa6a`
 
 Check whether your change touches covered code:
 
 ```sh
-git diff c69d896 -- src/kept.rs src/app.rs src/store.rs
+git diff 4a7aa6a -- src/kept.rs src/app.rs src/store.rs
 ```
 
 ## Properties verified
