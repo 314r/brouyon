@@ -16,6 +16,7 @@ use rune::{
     ScrollSpec, Side, SystemMaterial, Tx, WindowHandle, WindowOptions, WindowSpec, col, el, icon,
     row, text,
 };
+use rune_kit::ScrollBar;
 use std::sync::{Arc, Mutex};
 
 const IDLE_MINUTES: [f64; 8] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0];
@@ -429,7 +430,8 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .child(page_content),
+            .child(page_content)
+            .scroll_bar_styled(ui.scroll_bar()),
     );
 
     let mut root = row()
@@ -897,5 +899,56 @@ mod tests {
         rt.frame(0.30);
         assert!(!rt.state.idle_open);
         assert_eq!(rt.state.snapshot.config.idle, None);
+    }
+
+    #[test]
+    fn settings_page_shows_a_scrollbar_when_its_content_overflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::for_test(dir.path());
+        let bridge = Arc::new(Mutex::new(SettingsBridge::new(
+            config,
+            Desktop::default(),
+            None,
+        )));
+        let mut rt = Runtime::new(
+            SettingsState::new(bridge),
+            view,
+            (600.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        let elements = rt.elements();
+        let bar = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("scroll-bar"))
+            .expect("settings scrollbar present");
+        let thumb = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("thumb"))
+            .expect("settings scrollbar thumb present");
+        assert!(thumb.rect[3] > 0.0, "thumb must be sized when overflowing");
+        assert!(
+            bar.opacity < 0.05,
+            "settings scrollbar should auto-hide at rest, got {}",
+            bar.opacity
+        );
+        rt.pointer_move(
+            thumb.rect[0] + thumb.rect[2] * 0.5,
+            thumb.rect[1] + thumb.rect[3] * 0.5,
+        );
+        rt.frame(0.25);
+        rt.frame(0.45);
+        let revealed = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("scroll-bar"))
+            .expect("settings scrollbar present");
+        assert!(
+            revealed.opacity > 0.5,
+            "hovering the right edge should reveal the settings scrollbar, got {}",
+            revealed.opacity
+        );
     }
 }

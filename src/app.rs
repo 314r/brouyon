@@ -20,6 +20,7 @@ use rune::{
     Align, AppHandle, CloseResponse, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec,
     Side, SystemMaterial, TextEdit, Tx, WindowHandle, col, el, icon, row, text, text_input,
 };
+use rune_kit::ScrollBar;
 use std::{
     borrow::Cow,
     io,
@@ -37,6 +38,7 @@ const FOLDER_SETTLE: Duration = Duration::from_millis(100);
 
 const ROW_INSET: f32 = if MAC { 0.375 } else { 0.0 };
 const ROW_PADDING: f32 = if MAC { 0.625 } else { 0.75 };
+const ROW_PADDING_RIGHT: f32 = if MAC { 0.625 } else { 0.875 };
 const ROW_GAP: f32 = if MAC { 0.25 } else { 0.0 };
 const LIST_END: f32 = if MAC { 0.375 } else { 0.0 };
 const NOTE_RIGHT: f32 = 1.0;
@@ -1507,6 +1509,7 @@ impl Brouyon {
                 theme_copy.accent,
                 theme_copy.foreground,
             );
+            let row_pitch = row_height + ui.rems(ROW_GAP);
             col()
                 .key("note-list-scroll")
                 .grow(1.0)
@@ -1521,7 +1524,7 @@ impl Brouyon {
                         .virtual_rows_version(list_version)
                         .virtual_rows(
                             count,
-                            row_height + ui.rems(ROW_GAP),
+                            row_pitch,
                             move |s: &Self, idx| {
                                 let suffix = match s.row_note(
                                     in_trash,
@@ -1559,6 +1562,7 @@ impl Brouyon {
                             },
                         ),
                 )
+                .scroll_bar_styled(ui.scroll_bar().row_pitch(row_pitch))
         };
 
         let settings_btn = ui
@@ -1701,7 +1705,8 @@ impl Brouyon {
             .w_full()
             .h(height)
             .justify_center()
-            .px(ui.rems(ROW_PADDING))
+            .pl(ui.rems(ROW_PADDING))
+            .pr(ui.rems(ROW_PADDING_RIGHT))
             .clip_soft(0.0)
             .on_press_tx(move |s: &mut Self, tx: &mut Tx| {
                 s.restart_idle_timer(tx);
@@ -1764,6 +1769,11 @@ impl Brouyon {
             })
             .on_input_key(|s: &mut Self, ev, tx| s.on_editor_key(ev, tx));
 
+        let editor_bar = if title_bar::DRAWN {
+            ui.scroll_bar().track_offset(ui.rems(1.25), 0.0)
+        } else {
+            ui.scroll_bar()
+        };
         let mut editor_area = col()
             .key("editor-scroll")
             .grow(1.0)
@@ -1778,7 +1788,8 @@ impl Brouyon {
                 s.restart_idle_timer(tx);
                 s.focus_content(tx);
             })
-            .child(editor_field);
+            .child(editor_field)
+            .scroll_bar_styled(editor_bar);
 
         if title_bar::DRAWN {
             editor_area = el()
@@ -2125,7 +2136,7 @@ impl Brouyon {
             .label("Keyboard shortcuts")
             .modal_tx(true, |s: &mut Self, tx: &mut Tx| s.toggle_shortcuts(tx))
             .child(ui.dialog_title("Keyboard shortcuts"))
-            .child(rows);
+            .child(rows.scroll_bar_styled(ui.scroll_bar()));
         Some(
             el().key("shortcuts-backdrop")
                 .absolute(0.0, 0.0)
@@ -2777,6 +2788,108 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn note_list_and_editor_render_working_scrollbars() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&NotesDir::try_new(dir.path()).unwrap()).unwrap();
+        let mut long_body = String::from("# Long note\n");
+        for i in 0..80 {
+            long_body.push_str(&format!("Line {i} of the long note\n"));
+        }
+        let long_id = store.create(&long_body).unwrap();
+        for i in 0..30 {
+            fs::write(
+                dir.path()
+                    .join(format!("2026-11-{:02} 10-00-{:02}.md", 1 + (i % 28), i)),
+                format!("# Note {i}\nPreview line {i}"),
+            )
+            .unwrap();
+        }
+
+        let (mut rt, _) = headless(dir.path());
+        rt.state.selection = Selection::Note(long_id);
+        rt.state.editor = TextEdit::new(&long_body);
+        rt.state.sync_seen();
+        rt.frame(0.05);
+        rt.frame(0.10);
+
+        let bar_in = |rt: &Runtime<Brouyon>, area: &str| {
+            let elements = rt.elements();
+            let area_info = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(area))
+                .expect("scroll area present");
+            let in_area = |e: &&rune::ElementInfo| {
+                e.rect[0] >= area_info.rect[0] - 1.0
+                    && e.rect[0] + e.rect[2] <= area_info.rect[0] + area_info.rect[2] + 1.0
+                    && e.rect[1] >= area_info.rect[1] - 1.0
+                    && e.rect[1] + e.rect[3] <= area_info.rect[1] + area_info.rect[3] + 1.0
+            };
+            let bar = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("scroll-bar") && in_area(e))
+                .cloned()
+                .expect("scroll-bar inside area");
+            let thumb = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("thumb") && in_area(e))
+                .cloned()
+                .expect("thumb inside area");
+            (area_info.rect, bar, thumb)
+        };
+
+        let (list_area, list_bar, list_thumb) = bar_in(&rt, "note-list-scroll-scroll-area");
+        assert!(
+            list_thumb.rect[3] > 0.0 && list_thumb.rect[3] < list_area[3],
+            "note list thumb should reflect overflow: thumb={:?} area={:?}",
+            list_thumb.rect,
+            list_area
+        );
+        assert!(
+            list_bar.opacity < 0.05,
+            "note list scrollbar should auto-hide at rest, got opacity={}",
+            list_bar.opacity
+        );
+
+        // Hovering near the list's right edge reveals the overlay scrollbar, and dragging scrolls.
+        let before_scroll = rt.find("note-row-0").map(|(_, y)| y);
+        let drag_x = list_thumb.rect[0] + list_thumb.rect[2] * 0.5;
+        let drag_y0 = list_thumb.rect[1] + list_thumb.rect[3] * 0.5;
+        let drag_y1 = list_area[1] + list_area[3] - 20.0;
+        rt.pointer_move(drag_x, drag_y0);
+        rt.frame(0.30);
+        rt.frame(0.50);
+        let (_, revealed_bar, _) = bar_in(&rt, "note-list-scroll-scroll-area");
+        assert!(
+            revealed_bar.opacity > 0.5,
+            "hovering the right edge should reveal the list scrollbar, got opacity={}",
+            revealed_bar.opacity
+        );
+        rt.pointer_down(drag_x, drag_y0);
+        rt.pointer_move(drag_x, drag_y1);
+        rt.frame(0.55);
+        rt.pointer_up(drag_x, drag_y1);
+        rt.frame(0.60);
+        let after_scroll = rt.find("note-row-0").map(|(_, y)| y);
+        assert_ne!(
+            before_scroll, after_scroll,
+            "dragging the note list scrollbar thumb must scroll the list"
+        );
+
+        let (editor_area, editor_bar, editor_thumb) = bar_in(&rt, "editor-scroll-scroll-area");
+        assert!(
+            (editor_bar.rect[0] + editor_bar.rect[2] - 1060.0).abs() < 1.0,
+            "editor scrollbar should run along the window's right edge: {:?}",
+            editor_bar.rect
+        );
+        assert!(
+            editor_thumb.rect[3] > 0.0 && editor_thumb.rect[3] < editor_area[3],
+            "editor thumb should reflect overflow: thumb={:?} area={:?}",
+            editor_thumb.rect,
+            editor_area
+        );
+    }
+
+    #[test]
     #[ignore = "renders PNG screenshots to BROUYON_SCREENSHOTS"]
     fn screenshots() {
         let out_dir = std::path::PathBuf::from(
@@ -2849,6 +2962,19 @@ pub(crate) mod tests {
         snap("confirm", "1060x760", |s| {
             s.load_markdown_demo_for_test();
             s.open_confirm_empty_trash_for_test();
+        });
+        snap("scroll-list", "1060x760", |s| {
+            s.load_markdown_demo_for_test();
+            let now = SystemTime::now();
+            let day = Duration::from_secs(86_400);
+            for i in 1..=25u32 {
+                s.notes.push(Note::new(
+                    NoteId::parse(format!("2026-10-{:02} 10-00-{:02}.md", 1 + (i % 28), i))
+                        .unwrap(),
+                    format!("# Older note {i}\nA second line of preview text"),
+                    now - day * (i + 5),
+                ));
+            }
         });
         let glassy_path = snap("glassy", "1060x760", |s| {
             s.load_markdown_demo_for_test();

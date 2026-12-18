@@ -24,6 +24,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247
     "wayland-csd-title",
     "x11",
 ] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -2,10 +2,11 @@ use crate::{
     icons,
     look::MAC,
     macos,
-    theme::{Corners, Theme},
+    theme::{Appearance, Corners, Theme},
     title_bar::BAR_HEIGHT,
 };
 use rune::{Color, El, Icon, TextStyle, col, el, icon, row, text};
+use rune_kit::ScrollBarStyle;
 
 pub const BAR_BUTTON_HEIGHT: f32 = 1.875;
 pub const TAB_PADDING: f32 = 0.5;
@@ -57,6 +58,16 @@ impl<'a> Ui<'a> {
         } else {
             self.corners.md
         }
+    }
+
+    pub fn scroll_bar(&self) -> ScrollBarStyle {
+        let t = self.theme;
+        ScrollBarStyle::neutral(t.appearance == Appearance::Dark)
+            .thumb(t.foreground.alpha(0.35))
+            .thumb_hover(t.foreground.alpha(0.55))
+            .thumb_press(t.foreground.alpha(0.70))
+            .width(self.rems(0.25))
+            .hover_width(self.rems(0.375))
     }
 
     pub fn button_base(

@@ -483,6 +483,7 @@ dependencies = [
  "notify",
  "pulldown-cmark",
  "rune",
+ "rune-kit",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2938,6 +2939,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=2c23e0a197e7024dfa247111e3a484e9d9e5d1bb#2c23e0a197e7024dfa247111e3a484e9d9e5d1bb"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=2c23e0a197e7024dfa247111e3a484e9d9e5d1bb#2c23e0a197e7024dfa247111e3a484e9d9e5d1bb"
@@ -2961,6 +2970,18 @@ dependencies = [
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=2c23e0a197e7024dfa247111e3a484e9d9e5d1bb#2c23e0a197e7024dfa247111e3a484e9d9e5d1bb"
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=2c23e0a197e7024dfa247111e3a484e9d9e5d1bb#2c23e0a197e7024dfa247111e3a484e9d9e5d1bb"
+dependencies = [
+ "icu_normalizer",
+ "rune",
+ "rune-headless",
+ "rune-motion",
+ "unicode-segmentation",
+]
 
 [[package]]
 name = "rune-media"
