@@ -549,9 +549,7 @@ fn render_header(s: &SettingsState, ui: &Ui<'_>) -> El {
         .h(ui.rems(BAR_HEIGHT))
         .w_full()
         .center_y()
-        .justify_between()
-        .pl(ui.rems(1.25))
-        .pr(ui.rems(0.125))
+        .px(ui.rems(1.25))
         .border_sides([0.0, 0.0, 1.0, 0.0], t.divider())
         .child(
             text(s.section.title())
@@ -559,14 +557,7 @@ fn render_header(s: &SettingsState, ui: &Ui<'_>) -> El {
                 .color(t.foreground),
         );
 
-    if !title_bar::DRAWN {
-        bar = bar.child(
-            ui.icon_button("close-settings", &icons::CLOSE, "Close settings", "", false)
-                .on_press_tx(|_: &mut SettingsState, tx: &mut Tx| {
-                    kept::close_textless(tx);
-                }),
-        );
-    } else {
+    if title_bar::DRAWN {
         bar = bar.window_drag();
     }
     bar
