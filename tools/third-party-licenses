@@ -24,6 +24,11 @@ import tomllib
 OUTPUT = "THIRD-PARTY-LICENSES.txt"
 CONFIG = "tools/third-party-licenses.toml"
 LEGAL = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")
+LEGAL_EXTRA = re.compile(
+    r"^(?:THIRD[-_]?PARTY[-_]?(?:NOTICES?|LICEN[CS]ES?)|OFL)(?:[-_.]|$)"
+    r"|[-_](?:LICEN[CS]E|NOTICES?|OFL)\.[A-Za-z0-9]+$",
+    re.I,
+)
 CODE = {".c", ".cc", ".cjs", ".cpp", ".css", ".go", ".h", ".hpp", ".html", ".java", ".js", ".json",
         ".map", ".mjs", ".py", ".pyc", ".rs", ".ts", ".tsx", ".jsx"}
 DEFAULT_ALLOW = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BlueOak-1.0.0", "BSD-2-Clause",
@@ -178,7 +183,9 @@ def read_text(path):
 
 
 def is_legal(path):
-    return path.name.upper().startswith(LEGAL) and path.suffix.lower() not in CODE
+    return (
+        path.name.upper().startswith(LEGAL) or bool(LEGAL_EXTRA.search(path.name))
+    ) and path.suffix.lower() not in CODE
 
 
 def legal_files(directory, recursive=True, skip=(".git", "target")):
@@ -538,6 +545,11 @@ PYTHON_SNIPPET = r"""
 import json, sys
 from importlib import metadata
 LEGAL = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")
+LEGAL_EXTRA = re.compile(
+    r"^(?:THIRD[-_]?PARTY[-_]?(?:NOTICES?|LICEN[CS]ES?)|OFL)(?:[-_.]|$)"
+    r"|[-_](?:LICEN[CS]E|NOTICES?|OFL)\.[A-Za-z0-9]+$",
+    re.I,
+)
 out = []
 for dist in metadata.distributions():
     files = []

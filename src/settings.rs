@@ -745,7 +745,8 @@ fn render_about_page(ui: &Ui<'_>) -> El {
                 .child(row().wrap().gap(ui.rems(0.375)).child(source)),
         )
         .child(section_box("Thanks to", ui).child(ui.description(
-            "Rune for the interface, Omarchy for the look, Flexoki by Steph Ango and Tokyo \
+            "Rune by Anomaly for the interface, Omarchy for the look, gpui-omarchy by Jason Lee \
+             for the theme loader, corners and folder watcher, Flexoki by Steph Ango and Tokyo \
              Night by Enkia for the Light and Dark colours, pulldown-cmark for the Markdown, \
              and Lucide for the icons.",
         )))

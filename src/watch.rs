@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Adapted from gpui-omarchy's palette watcher, which is private to that crate.
+/// Adapted from gpui-omarchy's palette watcher.
 pub struct FolderWatcher {
     watcher: RecommendedWatcher,
     sender: async_channel::Sender<()>,

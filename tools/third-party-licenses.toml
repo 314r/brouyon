@@ -8,6 +8,12 @@ allow = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BlueOak-1.0.0"
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]
 # binaries = ["name"]          # default: every binary in the workspace
 
+[cargo.licenses]
+# rune embeds Inter (OFL-1.1, assets/Inter-LICENSE.txt) and Chromium cursor bitmaps (BSD-3-Clause, THIRD_PARTY_NOTICES.md).
+rune = "MIT AND BSD-3-Clause AND OFL-1.1"
+# sctk-adwaita embeds Cantarell-Regular.ttf (OFL-1.1) for Wayland client-side titlebars.
+sctk-adwaita = "MIT AND OFL-1.1"
+
 [[component]]
 # Theme loader, corners, and FolderWatcher are adapted from gpui-omarchy.
 name = "gpui-omarchy"
@@ -23,3 +29,11 @@ source = "https://lucide.dev"
 spdx = "ISC AND MIT"
 files = ["LICENSES/ISC-lucide.txt"]
 paths = ["src/icons.rs"]
+
+[[component]]
+# Cantarell-Regular.ttf is embedded by sctk-adwaita for Wayland client-side titlebars, without a separate license file in that crate.
+name = "Cantarell"
+version = "0.05"
+source = "https://gitlab.gnome.org/GNOME/cantarell-fonts"
+spdx = "OFL-1.1"
+files = ["LICENSES/OFL-1.1-cantarell.txt"]
