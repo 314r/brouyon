@@ -13,6 +13,8 @@ fi
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
 
+./bin/install-wgpu "$@"
+
 cd pkgbuild
 makepkg -fsi "$@"
 

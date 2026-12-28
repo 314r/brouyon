@@ -6,10 +6,40 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p target
 
-if [ -z "${BLOOD_CC:-}" ] && [ ! -f /usr/local/include/webgpu/webgpu.h ] && [ ! -f /usr/include/webgpu/webgpu.h ]; then
-    echo "Note: webgpu/webgpu.h not found in /usr/local/include or /usr/include." >&2
-    echo "Until anomalyco/blood#5959 is fixed, install wgpu-native v29 under /usr/local" >&2
-    echo "(include/webgpu -> /usr/local/include/webgpu, lib/libwgpu_native.so -> /usr/local/lib)." >&2
+# WORKAROUND(anomalyco/blood#5959): Blood v0.0.26 requires wgpu-native under /usr
+# or /usr/local for external .Blood pkg/ui builds. Once #5959 is fixed, this can
+# fall back to BLOOD_CC="$PWD/bin/wgpu-clang" for user-local prefixes while
+# keeping the post-build stub renderer check.
+has_wgpu_headers() {
+    for inc in /usr/local/include /usr/include; do
+        if [ -f "$inc/webgpu/webgpu.h" ] && [ -f "$inc/webgpu/wgpu.h" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+has_wgpu_lib() {
+    for lib in /usr/local/lib /usr/lib /usr/lib64 /usr/lib/*-linux-gnu; do
+        if [ -f "$lib/libwgpu_native.so" ] || [ -f "$lib/libwgpu_native.a" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ -z "${BLOOD_CC:-}" ] && { ! has_wgpu_headers || ! has_wgpu_lib; }; then
+    echo "error: wgpu-native v29 not found under /usr or /usr/local" >&2
+    echo "  (need include/webgpu/{webgpu.h,wgpu.h} and lib/libwgpu_native.so)." >&2
+    echo "Run ./bin/install-wgpu to install wgpu-native v29.0.1.1 (or ./bin/install on Arch/Omarchy)." >&2
+    exit 1
 fi
 
 blood build --release brouyon.main -o target/brouyon
+
+if grep -aFq "ui linux: built without the wgpu-native" target/brouyon; then
+    rm -f target/brouyon
+    echo "error: target/brouyon was built without the wgpu-native v29 renderer." >&2
+    echo "Run ./bin/install-wgpu to install wgpu-native v29.0.1.1 under /usr or /usr/local and rebuild." >&2
+    exit 1
+fi

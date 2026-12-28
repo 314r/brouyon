@@ -1,0 +1,27 @@
+# Companion Arch package for upstream gfx-rs/wgpu-native v29, required by Blood's pkg/ui
+# on Linux. Built and installed automatically by ./bin/install when wgpu-native>=29 is absent.
+# WORKAROUND(anomalyco/blood#5959): also satisfies Blood v0.0.26 external-package header
+# confinement under /usr/include. Re-check if Arch packages wgpu-native in extra or Blood
+# bundles/links it natively.
+pkgname=wgpu-native-bin
+pkgver=29.0.1.1
+pkgrel=1
+pkgdesc='Native WebGPU implementation based on wgpu-core (prebuilt release)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/gfx-rs/wgpu-native'
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'gcc-libs' 'vulkan-icd-loader')
+provides=("wgpu-native=$pkgver" 'webgpu-headers')
+conflicts=('wgpu-native' 'webgpu-headers' 'webgpu-headers-git')
+options=('!strip' '!debug' '!lto')
+source_x86_64=("wgpu-native-${pkgver}-x86_64.zip::https://github.com/gfx-rs/wgpu-native/releases/download/v${pkgver}/wgpu-linux-x86_64-release.zip")
+source_aarch64=("wgpu-native-${pkgver}-aarch64.zip::https://github.com/gfx-rs/wgpu-native/releases/download/v${pkgver}/wgpu-linux-aarch64-release.zip")
+sha256sums_x86_64=('95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a')
+sha256sums_aarch64=('015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a')
+
+package() {
+  install -Dm644 "$srcdir/include/webgpu/webgpu.h" "$pkgdir/usr/include/webgpu/webgpu.h"
+  install -Dm644 "$srcdir/include/webgpu/wgpu.h" "$pkgdir/usr/include/webgpu/wgpu.h"
+  install -Dm755 "$srcdir/lib/libwgpu_native.so" "$pkgdir/usr/lib/libwgpu_native.so"
+  install -Dm644 "$startdir/../../LICENSES/MIT-wgpu-native.txt" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

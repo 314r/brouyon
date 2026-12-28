@@ -2,4 +2,7 @@
 /target/
 /pkgbuild/pkg/
 /pkgbuild/src/
+/pkgbuild/*/pkg/
+/pkgbuild/*/src/
+/pkgbuild/wgpu-native/*.zip
 *.pkg.tar.*

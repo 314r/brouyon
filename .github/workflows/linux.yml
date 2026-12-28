@@ -31,12 +31,10 @@ jobs:
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
         with:
           version: "0.0.26"
-      - name: Install wgpu-native v29.0.1.1 under /usr/local
-        run: |
-          curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o /tmp/wgpu.zip
-          sudo unzip -q -o /tmp/wgpu.zip -d /usr/local
-          sudo ldconfig
-          rm -f /tmp/wgpu.zip
+      # WORKAROUND(anomalyco/blood#5959): installs wgpu-native under /usr/local until
+      # Blood allows user-local BLOOD_CC prefixes for external .Blood pkg/ui builds.
+      - name: Install wgpu-native v29.0.1.1
+        run: ./bin/install-wgpu
       - name: Fetch Blood packages
         run: blood pkg fetch
       - name: Run test suite, license check, and lint

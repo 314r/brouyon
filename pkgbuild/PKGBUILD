@@ -4,7 +4,7 @@ pkgname=brouyon
 pkgver=0.3.0
 pkgrel=1
 pkgdesc='Quick-capture markdown notes for Omarchy'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/314r/brouyon'
 license=('MIT')
 # Linked by Blood's pkg/ui (Wayland/X11, keyboard, Vulkan via wgpu-native, FreeType,
@@ -17,11 +17,12 @@ depends=(
   'harfbuzz'
   'fontconfig'
   'vulkan-icd-loader'
+  'wgpu-native>=29'
   'zenity'
   'xdg-utils'
 )
-# Blood v0.0.26 (~/.blood/bin/blood) and wgpu-native v29 (/usr/local) are provided
-# by the user's toolchain setup.
+# Blood v0.0.26 (~/.blood/bin/blood) is provided by the user's toolchain setup;
+# ./bin/install builds and installs pkgbuild/wgpu-native if wgpu-native>=29 is missing.
 makedepends=('clang' 'git')
 # Keeps makepkg's LTO flags away from the build, and skips a debug package nobody installs.
 options=('!lto' '!debug')

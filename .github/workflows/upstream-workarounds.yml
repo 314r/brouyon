@@ -1,0 +1,21 @@
+# Weekly check that alerts when any tracked upstream issue in tools/lint's
+# UPSTREAM_WORKAROUNDS is closed, so temporary workarounds can be removed.
+name: Upstream workarounds
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tracked upstream issue states
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./tools/lint --check-upstream

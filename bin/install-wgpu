@@ -1,0 +1,122 @@
+#!/bin/sh
+# WORKAROUND(anomalyco/blood#5959): Blood v0.0.26 rejects user-local BLOOD_CC
+# include paths for external .Blood packages, so pkg/ui needs wgpu-native v29
+# under /usr or /usr/local. Once #5959 is fixed, re-evaluate whether non-Arch
+# dev builds can drop system installation in favor of bin/wgpu-clang.
+#
+# Installs wgpu-native v29.0.1.1 (needed by Blood's pkg/ui on Linux).
+# On Arch/Omarchy, installs a pacman-tracked wgpu-native-bin package under /usr.
+# On other Linux distros, downloads and SHA-256-verifies the official release
+# archive into /usr/local (or WGPU_INSTALL_PREFIX).
+set -eu
+
+cd "$(dirname "$0")/.."
+
+if [ "$(uname -s)" != Linux ]; then
+    echo "error: wgpu-native Linux installer only supports Linux." >&2
+    exit 1
+fi
+
+WGPU_VERSION="29.0.1.1"
+WGPU_TAG="v${WGPU_VERSION}"
+
+# On Arch/Omarchy, prefer a pacman-tracked package under /usr unless a custom
+# prefix was explicitly requested.
+if [ -z "${WGPU_INSTALL_PREFIX:-}" ] && command -v pacman >/dev/null 2>&1 && command -v makepkg >/dev/null 2>&1 && [ -f pkgbuild/wgpu-native/PKGBUILD ]; then
+    if pacman -T 'wgpu-native>=29' >/dev/null 2>&1; then
+        exit 0
+    fi
+    (cd pkgbuild/wgpu-native && makepkg -fsi --asdeps "$@")
+    exit 0
+fi
+
+prefix="${WGPU_INSTALL_PREFIX:-/usr/local}"
+
+has_installed_wgpu() {
+    if [ -f "$prefix/include/webgpu/webgpu.h" ] && [ -f "$prefix/include/webgpu/wgpu.h" ] && [ -f "$prefix/lib/libwgpu_native.so" ]; then
+        return 0
+    fi
+    if [ -z "${WGPU_INSTALL_PREFIX:-}" ]; then
+        if [ -f /usr/include/webgpu/webgpu.h ] && [ -f /usr/include/webgpu/wgpu.h ]; then
+            for lib in /usr/lib /usr/lib64 /usr/lib/*-linux-gnu; do
+                if [ -f "$lib/libwgpu_native.so" ]; then
+                    return 0
+                fi
+            done
+        fi
+    fi
+    return 1
+}
+
+if has_installed_wgpu; then
+    exit 0
+fi
+
+run_priv() {
+    if [ "$(id -u)" -eq 0 ] || { [ -d "$prefix" ] && [ -w "$prefix" ]; }; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+install_from_dir() {
+    src="$1"
+    run_priv install -d "$prefix/include/webgpu" "$prefix/lib"
+    run_priv install -m644 "$src/include/webgpu/webgpu.h" "$src/include/webgpu/wgpu.h" "$prefix/include/webgpu/"
+    run_priv install -m755 "$src/lib/libwgpu_native.so" "$prefix/lib/libwgpu_native.so"
+    if [ "$prefix" = "/usr/local" ] || [ "$prefix" = "/usr" ]; then
+        if command -v ldconfig >/dev/null 2>&1; then
+            run_priv ldconfig
+        fi
+    fi
+}
+
+# Reuse a matching local checkout/unpack if already present.
+local_prefix="${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}"
+if [ -f "$local_prefix/wgpu-native-meta/wgpu-native-git-tag" ] && \
+   [ "$(tr -d '\r\n' < "$local_prefix/wgpu-native-meta/wgpu-native-git-tag")" = "$WGPU_TAG" ] && \
+   [ -f "$local_prefix/include/webgpu/webgpu.h" ] && \
+   [ -f "$local_prefix/include/webgpu/wgpu.h" ] && \
+   [ -f "$local_prefix/lib/libwgpu_native.so" ]; then
+    install_from_dir "$local_prefix"
+    exit 0
+fi
+
+case "$(uname -m)" in
+    x86_64)
+        asset="wgpu-linux-x86_64-release.zip"
+        sha256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+        ;;
+    aarch64|arm64)
+        asset="wgpu-linux-aarch64-release.zip"
+        sha256="015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"
+        ;;
+    *)
+        echo "error: unsupported Linux architecture for prebuilt wgpu-native: $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+tmp="$(mktemp -d)"
+cleanup() { rm -rf "$tmp"; }
+trap cleanup EXIT
+
+url="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_TAG}/${asset}"
+zip="$tmp/$asset"
+curl -fsSL "$url" -o "$zip"
+printf '%s  %s\n' "$sha256" "$zip" | sha256sum -c - >/dev/null
+
+mkdir -p "$tmp/unpacked"
+if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$zip" -d "$tmp/unpacked"
+elif command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xf "$zip" -C "$tmp/unpacked"
+elif command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$zip" "$tmp/unpacked"
+else
+    echo "error: need unzip, bsdtar, or python3 to unpack $asset" >&2
+    exit 1
+fi
+
+install_from_dir "$tmp/unpacked"

@@ -31,7 +31,7 @@ Texts: b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57
 
 wgpu-native 29.0.1.1
 Source: https://github.com/gfx-rs/wgpu-native
-In this repository: bin/wgpu-clang
+In this repository: bin/install-wgpu bin/wgpu-clang pkgbuild/wgpu-native/PKGBUILD
 SPDX: MIT OR Apache-2.0
 Selected: MIT
 Texts: c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4

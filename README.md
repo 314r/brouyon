@@ -50,7 +50,7 @@ Brouyon opens straight to a blank note with the cursor ready to go — no "new n
 
 ## ⚡ Installation
 
-On Omarchy (or Arch Linux), install [Blood](https://github.com/anomalyco/blood) `v0.0.26` in `~/.blood/bin` and [wgpu-native](https://github.com/gfx-rs/wgpu-native) `v29` under `/usr/local` (`include/webgpu/` and `lib/libwgpu_native.so`), then run:
+On Omarchy (or Arch Linux), install [Blood](https://github.com/anomalyco/blood) `v0.0.26` in `~/.blood/bin`, then run:
 
 ```bash
 sudo pacman -S --needed base-devel clang git wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig vulkan-icd-loader zenity xdg-utils
@@ -59,7 +59,7 @@ cd brouyon
 ./bin/install
 ```
 
-`./bin/install` fetches the pinned Blood packages and [Bloodarchy](https://github.com/314r/bloodarchy), builds an Arch package, and installs it (pacman asks for your password) so Brouyon shows up in the Omarchy launcher. Update later with `git pull && ./bin/install`; remove with `sudo pacman -R brouyon` (your notes stay untouched).
+`./bin/install` fetches the pinned Blood packages and [Bloodarchy](https://github.com/314r/bloodarchy), installs [wgpu-native](https://github.com/gfx-rs/wgpu-native) `v29` as a pacman package if it isn't installed yet, builds Brouyon as an Arch package, and installs it (pacman asks for your password) so Brouyon shows up in the Omarchy launcher. Update later with `git pull && ./bin/install`; remove with `sudo pacman -Rs brouyon` (your notes stay untouched).
 
 <div align="right"><a href="#readme-top">↑ back to top</a></div>
 

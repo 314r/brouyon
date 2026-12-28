@@ -1,6 +1,8 @@
 #!/bin/sh
-# Clang wrapper pointing local pkg/ui workspace builds at a user-local
-# wgpu-native v29 installation, as documented in anomalyco/blood pkg/ui/README.md.
+# Clang wrapper pointing pkg/ui builds at a user-local wgpu-native v29
+# installation, as documented in anomalyco/blood pkg/ui/README.md.
+# WORKAROUND(anomalyco/blood#5959): blocked for external .Blood pkg/ui consumers
+# on Blood v0.0.26; wire back into bin/build and bin/dev once #5959 is fixed.
 set -eu
 probe=1
 for arg in "$@"; do

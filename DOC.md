@@ -144,18 +144,21 @@ for Omarchy desktop integration, icons and controls.
 
 ### Workspace setup
 
-Install Blood `v0.0.26` (`~/.blood/bin/blood`) and `wgpu-native` `v29` under `/usr/local`
-(`include/webgpu/` and `lib/libwgpu_native.so`, which `pkg/ui` searches automatically;
-until `anomalyco/blood#5959` allows user-local `BLOOD_CC` include prefixes for external
-`.Blood` packages, `bin/wgpu-clang` only applies to local `pkg/ui` workspace builds).
-Headless tests via `./bin/test` do not require `wgpu-native`.
-
-Fetch the locked dependencies (`ui`, `ui.app`, `ui.tokens`, `md`, `toml`, `watch`, `time`,
-`verify`, and `bloodarchy` from GitHub):
+Install Blood `v0.0.26` (`~/.blood/bin/blood`), then install `wgpu-native` `v29.0.1.1`
+(which `pkg/ui` searches under `/usr` and `/usr/local` automatically; until
+`anomalyco/blood#5959` allows user-local `BLOOD_CC` include prefixes for external
+`.Blood` packages, `bin/wgpu-clang` only applies to local `pkg/ui` workspace builds)
+and fetch the locked dependencies (`ui`, `ui.app`, `ui.tokens`, `md`, `toml`, `watch`,
+`time`, `verify`, and `bloodarchy` from GitHub):
 
 ```sh
+./bin/install-wgpu
 blood pkg fetch
 ```
+
+`./bin/install-wgpu` installs a pacman-tracked `wgpu-native-bin` package under `/usr` on
+Arch/Omarchy, or the SHA-256-verified release under `/usr/local` on other Linux distros.
+Headless tests via `./bin/test` do not require `wgpu-native`.
 
 ### Tests and checks
 
@@ -199,3 +202,17 @@ wgpu renderer):
 ./target/brouyon --headless-render /tmp/brouyon-settings.png --settings
 ./target/brouyon --headless-render /tmp/brouyon-light.png --sample --light
 ```
+
+### Tracked upstream workarounds
+
+Every temporary workaround for an upstream bug is tagged with `WORKAROUND(<owner/repo#num>)`
+and registered in `UPSTREAM_WORKAROUNDS` inside `tools/lint`:
+
+- **`tools/lint`** (run by `./bin/test`) automatically fails whenever `workspace.blood` bumps
+  the Blood toolchain version, prompting you to re-check every tracked issue before keeping it.
+- **`./tools/lint --check-upstream`** (also run weekly by `.github/workflows/upstream-workarounds.yml`)
+  queries GitHub and fails as soon as a tracked issue is closed.
+
+| Upstream issue | Last verified | Find all sites | How to verify fixed & clean up |
+|---|---|---|---|
+| [anomalyco/blood#5959](https://github.com/anomalyco/blood/issues/5959) | Blood `v0.0.26` | `git grep 'WORKAROUND(anomalyco/blood#5959)'` | Without `wgpu-native` in `/usr` or `/usr/local`, run `BLOOD_CC="$PWD/bin/wgpu-clang" blood build brouyon.main -o /tmp/brouyon-test` against `~/.local/wgpu-native`. Once it links `libwgpu_native.so`, let `bin/build` and `bin/dev` fall back to `bin/wgpu-clang` (keep the post-build stub check; keep `pkgbuild/wgpu-native` only while Arch `extra` does not package `wgpu-native>=29`). |

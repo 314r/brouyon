@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
 """Checks repository rules that no compiler knows."""
 
+import json
+import os
 import re
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 AUTHOR = "Pierre Svaert (314r)"
 NOT_OURS_DIRS = ("LICENSES/", ".blood/", "target/")
 NOT_OURS_FILES = {"package.lock", "THIRD-PARTY-LICENSES.txt", "tools/lint"}
+
+# Workarounds for upstream bugs, each pinned to the Blood toolchain version where it was
+# last verified needed. When bumping Blood in workspace.blood, tools/lint fails until the
+# upstream issue is re-checked and every matching WORKAROUND(<issue>) site is either
+# removed or re-verified. Run `./tools/lint --check-upstream` to query GitHub issue state.
+UPSTREAM_WORKAROUNDS = (
+    ("anomalyco/blood#5959", "0.0.26"),
+)
 
 
 def tracked():
@@ -157,16 +169,105 @@ def blood_toolchain_versions_match(files):
         yield f"Blood toolchain version mismatch ({summary})"
 
 
+def parse_github_issue(issue):
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)", issue)
+    if not match:
+        raise ValueError(f"unsupported upstream issue reference: {issue}")
+    return match.group(1), match.group(2)
+
+
+def issue_url(issue):
+    repo, number = parse_github_issue(issue)
+    return f"https://github.com/{repo}/issues/{number}"
+
+
+def upstream_workarounds_are_rechecked(files):
+    ws = re.search(r'toolchain:\s*"([^"]+)"', files.get("workspace.blood", ""))
+    toolchain = ws.group(1) if ws else None
+    tracked_issues = {issue for issue, _ in UPSTREAM_WORKAROUNDS}
+
+    for name, text in files.items():
+        for match in re.finditer(r"WORKAROUND\(([^)<>]+)\)", text):
+            issue = match.group(1)
+            if issue not in tracked_issues:
+                yield (
+                    f"{name}:{line_of_offset(text, match.start())}: untracked "
+                    f"WORKAROUND({issue}); register it in UPSTREAM_WORKAROUNDS in tools/lint"
+                )
+
+    for issue, verified_on in UPSTREAM_WORKAROUNDS:
+        marker = f"WORKAROUND({issue})"
+        tagged = sorted(name for name, text in files.items() if marker in text)
+        if not tagged:
+            yield (
+                f"tools/lint: tracked workaround {issue} has no {marker} markers left; "
+                "remove it from UPSTREAM_WORKAROUNDS"
+            )
+            continue
+        if toolchain and toolchain != verified_on:
+            yield (
+                f"upstream workaround {issue} was last verified on Blood {verified_on} "
+                f"(workspace is now {toolchain}): check {issue_url(issue)} — if fixed, "
+                f"clean up {', '.join(tagged)}; if still needed, update verified_on in tools/lint"
+            )
+
+
+def check_upstream_issues(files):
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    problems = []
+    for issue, verified_on in UPSTREAM_WORKAROUNDS:
+        repo, number = parse_github_issue(issue)
+        api_url = f"https://api.github.com/repos/{repo}/issues/{number}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "brouyon-tools-lint",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(api_url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as exc:
+            problems.append(f"{issue}: failed to query {api_url}: {exc}")
+            continue
+        state = data.get("state", "unknown")
+        marker = f"WORKAROUND({issue})"
+        tagged = sorted(name for name, text in files.items() if marker in text)
+        if state == "closed":
+            problems.append(
+                f"{issue} is CLOSED ({issue_url(issue)}, last verified on Blood {verified_on}): "
+                f"test and remove workarounds in {', '.join(tagged)}"
+            )
+        else:
+            print(f"OPEN {issue} (verified on Blood {verified_on}): {issue_url(issue)}")
+    return problems
+
+
 RULES = [
     credits_match_the_code,
     brouyon_is_not_compared_with_drafts,
     versions_match,
     blood_toolchain_versions_match,
+    upstream_workarounds_are_rechecked,
 ]
 
 
 def main():
+    args = sys.argv[1:]
+    if args not in ([], ["--check-upstream"]):
+        print("usage: tools/lint [--check-upstream]", file=sys.stderr)
+        return 2
     files = dict(tracked())
+    if args == ["--check-upstream"]:
+        problems = check_upstream_issues(files)
+        for problem in problems:
+            print(problem)
+        print(
+            f"{'FAIL' if problems else 'PASS'} tools/lint --check-upstream: "
+            f"{len(UPSTREAM_WORKAROUNDS)} tracked issues"
+        )
+        return 1 if problems else 0
     problems = [problem for rule in RULES for problem in rule(files)]
     for problem in problems:
         print(problem)
