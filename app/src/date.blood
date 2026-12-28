@@ -1,0 +1,67 @@
+namespace brouyon
+
+priv fn push_2d(mut out: str, v: u64) {
+    let hi = (v / 10u64) % 10u64
+    let lo = v % 10u64
+    out.push_byte((48u64 + hi).to_u8())
+    out.push_byte((48u64 + lo).to_u8())
+}
+
+priv fn push_4d(mut out: str, v: i32) {
+    let u = if v < 0i32 { 0u64 } else { v.to_u64() }
+    out.push_byte((48u64 + ((u / 1000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((u / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((u / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (u % 10u64)).to_u8())
+}
+
+/// Converts a UTC timestamp into local civil `DateTime`, falling back to UTC
+/// if the host timezone cannot be queried.
+pub fn local_datetime(t: std.time.Timestamp) -> std.time.DateTime needs { std.sys.Clock } {
+    std.time.local(t) catch {
+        std.sys.IoError { .. } => std.time.at_offset(t, 0i64)
+    }
+}
+
+/// Formats a creation timestamp as `YYYY-MM-DD HH-MM-SS` for note filenames.
+pub fn format_note_stem(dt: std.time.DateTime) -> str {
+    let out = std.text.with_capacity(19u64)
+    push_4d(mut out, dt.date.year)
+    out.push("-")
+    push_2d(mut out, dt.date.month.to_u64())
+    out.push("-")
+    push_2d(mut out, dt.date.day.to_u64())
+    out.push(" ")
+    push_2d(mut out, dt.time.hour.to_u64())
+    out.push("-")
+    push_2d(mut out, dt.time.minute.to_u64())
+    out.push("-")
+    push_2d(mut out, dt.time.second.to_u64())
+    out
+}
+
+/// Formats a note's modified date relative to `now`:
+/// - same day: `HH:MM`
+/// - yesterday: `Yesterday`
+/// - same year: `D Mon`
+/// - earlier year: `D Mon YYYY`
+pub fn format_relative_date(dt: std.time.DateTime, now: std.time.DateTime) -> str {
+    let days_ago = std.time.days_from_civil(now.date) - std.time.days_from_civil(dt.date)
+    if days_ago == 0i64 {
+        let out = std.text.with_capacity(5u64)
+        push_2d(mut out, dt.time.hour.to_u64())
+        out.push(":")
+        push_2d(mut out, dt.time.minute.to_u64())
+        return out
+    }
+    if days_ago == 1i64 {
+        return "Yesterday"
+    }
+    let mon = std.time.month_short(dt.date.month)
+    let day = dt.date.day.to_u64()
+    if dt.date.year == now.date.year {
+        "$day $mon"
+    } else {
+        "$day $mon ${dt.date.year}"
+    }
+}

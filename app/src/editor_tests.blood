@@ -1,0 +1,154 @@
+namespace brouyon
+
+test "editor inserts, moves, selects, and updates markdown word count" {
+    let ed = EditorState.new("Start typing…")
+    assert ed.insert_text("# Hello **world**", true)
+    assert ed.text == "# Hello **world**"
+    assert ed.word_count == 2u64
+    assert ed.cursor() == 17u64
+
+    // Backspace deletes last char and coalesces undo
+    assert ed.backspace(false)
+    assert ed.text == "# Hello **world*"
+    assert ed.undo()
+    assert ed.text == "# Hello **world**"
+    assert ed.redo()
+    assert ed.text == "# Hello **world*"
+}
+
+test "editor handles UTF-8 multi-byte boundaries safely" {
+    let ed = EditorState.new("")
+    assert ed.insert_text("café — 日本語", false)
+    let end = ed.cursor()
+    assert end == ed.text.len()
+    // Move left one char at a time back over 3 CJK chars
+    let (_, _) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Left, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_none(), time_ns: 0u64
+    })
+    assert ed.cursor() < end
+    assert ed.backspace(false)
+    assert ed.text == "café — 日語"
+}
+
+test "editor word navigation and Ctrl+Backspace / Ctrl+Delete" {
+    let ed = EditorState.new("")
+    ed.set_value("alpha beta gamma", true)
+    ed.set_selected_range(16u64, 16u64)
+    let (_, _) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Left, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_ctrl(), time_ns: 0u64
+    })
+    assert ed.cursor() == 11u64
+    let (_, act) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Backspace, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_ctrl(), time_ns: 0u64
+    })
+    assert act == .Changed
+    assert ed.text == "alpha gamma"
+}
+
+test "editor readonly blocks typing and deletes but allows selection and copy" {
+    let ed = EditorState.new("")
+    ed.set_value("trashed note", true)
+    ed.set_readonly(true)
+
+    let (_, act_type) = ed.handle_input(ui.InputEvent {
+        kind: .Text { text: "x" }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_none(), time_ns: 0u64
+    })
+    assert ed.text == "trashed note"
+    assert act_type == .Activity
+
+    let (_, _) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Char { ch: 'a' }, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_ctrl(), time_ns: 0u64
+    })
+    let (_, act_copy) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Char { ch: 'c' }, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_ctrl(), time_ns: 0u64
+    })
+    assert act_copy == .CopyClipboard { text: "trashed note" }
+}
+
+test "editor soft wraps long lines and supports vertical navigation across wraps" {
+    let ed = EditorState.new("")
+    ed.sync_metrics(200.0, 200.0, 14.0, 22.0, 8.0)
+    ed.set_value("one two three four five six seven eight nine ten", true)
+    assert ed.visual_lines.len() >= 2u64
+
+    ed.set_selected_range(0u64, 0u64)
+    let (_, _) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Down, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }
+        mods: mod_none(), time_ns: 0u64
+    })
+    assert ed.cursor() > 0u64
+    assert ed.cursor() == ed.visual_lines[1u64].start
+}
+
+test "editor emits PressEnter and ToggleTask actions" {
+    let ed = EditorState.new("")
+    ed.set_value("- [ ] buy milk", true)
+    let (_, act1) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Enter, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_none(), time_ns: 0u64
+    })
+    assert act1 == .PressEnter { shift: false }
+
+    let (_, act2) = ed.handle_input(ui.InputEvent {
+        kind: .Key { key: .Enter, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_ctrl(), time_ns: 0u64
+    })
+    assert act2 == .ToggleTask
+}
+
+test "editor pointer double click selects word and triple click selects line" {
+    let ed = EditorState.new("")
+    ed.sync_metrics(400.0, 200.0, 14.0, 22.0, 8.0)
+    ed.set_paddings(20.0, 20.0, 20.0, 20.0)
+    ed.set_value("hello world\nsecond line", true)
+
+    // Click inside "world" (char index ~7 => x = 20 + 7*8 = 76)
+    let (_, _) = ed.handle_input(ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 2u32 }
+        x: 76.0, y: 28.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 }
+        mods: mod_none(), time_ns: 0u64
+    })
+    assert ed.selected_text() == "world"
+
+    let (_, _) = ed.handle_input(ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 3u32 }
+        x: 76.0, y: 28.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 }
+        mods: mod_none(), time_ns: 0u64
+    })
+    assert ed.selected_text() == "hello world"
+}
+
+test "resolve_markdown_style maps marks to faces and theme colors" {
+    let t = bloodarchy.Theme.omarchy_default()
+    let (fg_h, face_h, ul_h, st_h) = resolve_markdown_style(MD_HEADING, t, 16u8, 17u8, 18u8, 19u8)
+    assert fg_h == t.accent
+    assert face_h == 17u8
+    assert !ul_h && !st_h
+
+    let (fg_bi, face_bi, _, _) = resolve_markdown_style(MD_STRONG | MD_EMPHASIS, t, 16u8, 17u8, 18u8, 19u8)
+    assert fg_bi == t.foreground
+    assert face_bi == 19u8
+
+    let (fg_l, _, ul_l, _) = resolve_markdown_style(MD_LINK, t, 16u8, 17u8, 18u8, 19u8)
+    assert fg_l == t.accent
+    assert ul_l
+
+    let (fg_s, _, _, st_s) = resolve_markdown_style(MD_STRIKE, t, 16u8, 17u8, 18u8, 19u8)
+    assert fg_s == t.secondary
+    assert st_s
+}

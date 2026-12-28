@@ -1,0 +1,84 @@
+namespace brouyon
+
+test "config defaults and tilde/relative notes_dir resolution" {
+    provide { std.sys.MemFs } {
+        let (cfg, problem) = Config.load_from("/cfg/config.toml", "/data", "/home/me")
+        assert problem is .None
+        assert cfg.notes_dir.path == "/data/brouyon"
+        assert cfg.default_notes_dir.path == "/data/brouyon"
+        assert cfg.idle == .Some(IdleDelay { secs: 300u64 })
+        assert cfg.theme == .Omarchy
+        assert cfg.text_percent.value == 100u32
+        assert cfg.copy_as == .Markdown
+        assert cfg.rem_px(bloodarchy.TextScale { value: 1.5 }) == 24.0
+
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write("/cfg/config.toml", std.bytes.of_str("notes_dir = \"~/Notes\"\nidle_minutes = 0.5\n"))?
+        let (cfg2, p2) = Config.load_from("/cfg/config.toml", "/data", "/home/me")
+        assert p2 is .None
+        assert cfg2.notes_dir.path == "/home/me/Notes"
+        assert cfg2.idle == .Some(IdleDelay { secs: 30u64 })
+
+        std.sys.Fs.write("/cfg/config.toml", std.bytes.of_str("notes_dir = \"Notes\"\nidle_minutes = 0\n"))?
+        let (cfg3, p3) = Config.load_from("/cfg/config.toml", "/data", "/home/me")
+        assert p3 is .None
+        assert cfg3.notes_dir.path == "/home/me/Notes"
+        assert cfg3.idle is .None
+    }
+}
+
+test "invalid or unknown config is rejected atomically and never overwritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let broken = "text_percent = 150\nunknown_key = 1\n"
+        std.sys.Fs.write("/cfg/config.toml", std.bytes.of_str(broken))?
+
+        let (cfg, problem) = Config.load_from("/cfg/config.toml", "/data", "/home/me")
+        assert problem is .Some(_)
+        assert cfg.text_percent.value == 100u32
+
+        let save_failed = try {
+            cfg.set_theme(.Dark)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert save_failed
+        assert cfg.theme == .Dark
+        assert std.sys.Fs.read_text("/cfg/config.toml")? == broken
+    }
+}
+
+test "saving preserves comments and round-trips every setting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let initial = "# my setup\ntheme = \"light\" # easier in the sun\nnotes_dir = \"~/Notes\" # synced\n"
+        std.sys.Fs.write("/cfg/config.toml", std.bytes.of_str(initial))?
+
+        let (cfg, problem) = Config.load_from("/cfg/config.toml", "/data", "/home/me")
+        assert problem is .None
+        assert cfg.theme == .Light
+
+        cfg.set_theme(.Dark)?
+        cfg.set_text_percent(bloodarchy.TextPercent.nearest(120u32))?
+        cfg.set_idle(IdleDelay.from_minutes(10.0))?
+        cfg.set_copy_as(.Text)?
+
+        let saved = std.sys.Fs.read_text("/cfg/config.toml")?
+        assert saved.contains("# my setup")
+        assert saved.contains("# easier in the sun")
+        assert saved.contains("# synced")
+
+        let (reloaded, p2) = Config.load_from("/cfg/config.toml", "/data", "/home/me")
+        assert p2 is .None
+        assert reloaded.theme == .Dark
+        assert reloaded.text_percent.value == 120u32
+        assert reloaded.idle == .Some(IdleDelay { secs: 600u64 })
+        assert reloaded.copy_as == .Text
+
+        cfg.set_notes_dir(.None)?
+        let after_reset = std.sys.Fs.read_text("/cfg/config.toml")?
+        assert !after_reset.contains("notes_dir")
+        assert cfg.notes_dir.path == "/data/brouyon"
+    }
+}

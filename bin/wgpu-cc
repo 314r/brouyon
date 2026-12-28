@@ -1,0 +1,6 @@
+#!/bin/sh
+# Clang wrapper pointing pkg/ui at a user-local wgpu-native v29 installation,
+# as documented in anomalyco/blood pkg/ui/README.md.
+set -eu
+prefix="${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}"
+exec "${CLANG:-clang}" -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

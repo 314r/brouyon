@@ -1,0 +1,377 @@
+namespace brouyon
+
+priv fn make_test_app(dir: str) -> Brouyon needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let store = Store.open(NotesDir.new(dir))?
+    let cfg = Config.for_test(dir)
+    let omarchy = bloodarchy.DesktopState {
+        home: ""
+        paths: bloodarchy.OmarchyPaths.new("", "")
+        snapshot: bloodarchy.OmarchySnapshot {
+            opaque_toggle: bloodarchy.FileStamp {}
+            glassy_toggle: bloodarchy.FileStamp {}
+            theme_colors: bloodarchy.FileStamp {}
+            theme_light: bloodarchy.FileStamp {}
+            theme_shell: bloodarchy.FileStamp {}
+            config_shell: bloodarchy.FileStamp {}
+            fontconfig: bloodarchy.FileStamp {}
+            legacy_colors: bloodarchy.FileStamp {}
+        }
+        hypr_dir: .None
+        desktop: bloodarchy.Desktop.default_val()
+        theme: bloodarchy.Theme.omarchy_default()
+        corners: bloodarchy.Corners.sharp()
+        fonts_loaded: false
+    }
+    let theme = bloodarchy.Theme.omarchy_default()
+    Brouyon.new(move store, move cfg, move omarchy, move theme)
+}
+
+priv fn dispatch(mut app: Brouyon, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(move msg, mut cmds)
+    let (_, _, _) = app.drain_core_effects()
+}
+
+priv fn dispatch_returning_host(mut app: Brouyon, move msg: Msg) -> Vec<AppEffect> needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(move msg, mut cmds)
+    let (host, _, _) = app.drain_core_effects()
+    host
+}
+
+priv fn type_str(mut app: Brouyon, s: str) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let ev = ui.InputEvent {
+        kind: .Text { text: s.clone() }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+        mods: mod_none(), time_ns: 0u64
+    }
+    dispatch(mut app, .EditorInput { ev: move ev })
+}
+
+test "app creates note on flush, lists it, and switches back to blank" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-1"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        assert app.selection == .Blank
+        assert app.notes.is_empty()
+
+        type_str(mut app, "# First note\nHello world")
+        assert !app.save_state.is_kept()
+        assert app.save_due_ns is .Some(_)
+
+        dispatch(mut app, .SaveTimerFired)
+        assert app.save_state.is_kept()
+        assert app.notes.len() == 1u64
+        assert app.selection is .Note { .. }
+        assert app.editor.word_count == 4u64
+
+        dispatch(mut app, .NewNote)
+        assert app.selection == .Blank
+        assert app.editor.text == ""
+        assert app.notes.len() == 1u64
+    }
+}
+
+test "app preserves external conflict as a new note with notice" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-2"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        type_str(mut app, "original")
+        dispatch(mut app, .SaveTimerFired)
+        let .Note { id } = app.selection.clone() else { assert false; return }
+
+        let path = bloodarchy.path_join(dir, id)
+        std.sys.Fs.write(path, std.bytes.of_str("theirs"))?
+
+        type_str(mut app, " + mine")
+        dispatch(mut app, .SaveTimerFired)
+
+        assert app.notes.len() == 2u64
+        assert app.notice == .Some("Changed elsewhere. Your version is a new note.")
+        assert std.sys.Fs.read_text(path)? == "theirs"
+        let .Note { id: new_id } = app.selection.clone() else { assert false; return }
+        assert new_id != id
+        assert app.store.read(new_id)? == "original + mine"
+    }
+}
+
+test "app trash, restore, purge with conflict protection, and empty trash" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-3"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        type_str(mut app, "alpha note")
+        dispatch(mut app, .SaveTimerFired)
+        let .Note { id: id1 } = app.selection.clone() else { assert false; return }
+
+        dispatch(mut app, .MoveToTrash)
+        assert app.notes.is_empty()
+        assert app.trash.len() == 1u64
+        assert app.selection == .Blank
+
+        dispatch(mut app, .ShowTrash)
+        assert app.selection.in_trash()
+        assert app.editor.readonly
+        assert app.editor.text == "alpha note"
+
+        let .Trashed { id: tid } = app.selection.clone() else { assert false; return }
+        dispatch(mut app, .Restore { id: move tid })
+        assert !app.selection.in_trash()
+        assert !app.editor.readonly
+        assert app.notes.len() == 1u64
+        assert app.trash.is_empty()
+
+        dispatch(mut app, .MoveToTrash)
+        dispatch(mut app, .ShowTrash)
+        let .Trashed { id: tid2 } = app.selection.clone() else { assert false; return }
+        dispatch(mut app, .AskDeleteForever { id: tid2.clone() })
+        assert app.confirm is .Some(_)
+
+        let trash_path = bloodarchy.path_join(bloodarchy.path_join(dir, TRASH_DIR), tid2)
+        std.sys.Fs.write(trash_path, std.bytes.of_str("changed in trash"))?
+
+        dispatch(mut app, .AnswerConfirm { confirmed: true })
+        assert app.trash.len() == 1u64
+        assert app.editor.text == "changed in trash"
+        assert app.notice == .Some("Changed elsewhere, so it wasn't deleted.")
+
+        dispatch(mut app, .AskEmptyTrash)
+        dispatch(mut app, .AnswerConfirm { confirmed: true })
+        assert app.trash.is_empty()
+        assert !app.selection.in_trash()
+        let _ = id1
+    }
+}
+
+test "app copy emits Markdown and plain text clipboard effects and persists format" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-4"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        type_str(mut app, "# Title\n\nHello **world**!")
+        dispatch(mut app, .SaveTimerFired)
+
+        let host_md = dispatch_returning_host(mut app, .CopyNote { format: .Markdown })
+        assert host_md.len() == 1u64
+        assert host_md[0u64] == .WriteClipboard { text: "# Title\n\nHello **world**!" }
+        assert app.copied == .Some(.Markdown)
+
+        let host_txt = dispatch_returning_host(mut app, .CopyNote { format: .Text })
+        assert host_txt.len() == 1u64
+        assert host_txt[0u64] == .WriteClipboard { text: "Title\n\nHello world!" }
+        assert app.config.copy_as == .Text
+        assert app.copied == .Some(.Text)
+    }
+}
+
+test "app idle timer pauses while dialog open and returns to Blank otherwise" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-5"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        type_str(mut app, "working draft")
+        dispatch(mut app, .SaveTimerFired)
+        assert app.selection is .Note { .. }
+
+        dispatch(mut app, .ToggleShortcuts)
+        assert app.shortcuts_open
+        dispatch(mut app, .IdleTimerFired)
+        assert app.selection is .Note { .. }
+        assert app.idle_due_ns is .Some(_)
+
+        dispatch(mut app, .CloseShortcuts)
+        dispatch(mut app, .IdleTimerFired)
+        assert app.selection == .Blank
+        assert app.editor.text == ""
+    }
+}
+
+test "app smart Enter list continuation and Ctrl+Enter task toggle" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-6"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        type_str(mut app, "- [ ] ship blood app")
+        let enter_ev = ui.InputEvent {
+            kind: .Key { key: .Enter, repeat: false }
+            x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+            mods: mod_none(), time_ns: 0u64
+        }
+        dispatch(mut app, .EditorInput { ev: move enter_ev })
+        assert app.editor.text == "- [ ] ship blood app\n- [ ] "
+
+        let toggle_ev = ui.InputEvent {
+            kind: .Key { key: .Enter, repeat: false }
+            x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+            mods: mod_ctrl(), time_ns: 0u64
+        }
+        dispatch(mut app, .EditorInput { ev: move toggle_ev })
+        assert app.editor.text == "- [ ] ship blood app\n- [x] "
+    }
+}
+
+test "settings idle_options includes custom delay sorted and labels match GPUI" {
+    assert idle_label(.None) == "Never"
+    assert idle_label(IdleDelay.from_minutes(1.0)) == "After 1 minute"
+    assert idle_label(IdleDelay.from_minutes(15.0)) == "After 15 minutes"
+    assert idle_label(IdleDelay.from_minutes(60.0)) == "After 1 hour"
+    assert idle_label(.Some(IdleDelay.from_secs(90u64))) == "After 90 seconds"
+
+    let custom: Option<IdleDelay> = .Some(IdleDelay.from_secs(180u64))
+    let opts = idle_options(custom)
+    assert opts.len() == 9u64
+    assert opts[3u64] == custom
+}
+
+test "headless draw_main and draw_settings build valid pkg/ui scenes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-7"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        type_str(mut app, "# Heading\n\nBody with **bold** and `code`.")
+        dispatch(mut app, .SaveTimerFired)
+
+        let v1 = ui.View.empty<Msg>(1060.0, 760.0)
+        draw_main(app, mut v1)
+        assert v1.node_count() > 10u64
+
+        app.filter_open = true
+        app.copy_menu_open = true
+        let v2 = ui.View.empty<Msg>(1060.0, 760.0)
+        draw_main(app, mut v2)
+        assert v2.node_count() > v1.node_count()
+
+        app.shortcuts_open = true
+        let v3 = ui.View.empty<Msg>(1060.0, 760.0)
+        draw_main(app, mut v3)
+        assert v3.node_count() > 10u64
+
+        app.settings.open = true
+        for i in 0u64..3u64 {
+            app.settings.section = ALL_SETTINGS_SECTIONS[i]
+            app.settings.idle_dropdown_open = i == 1u64
+            let vs = ui.View.empty<Msg>(1060.0, 760.0)
+            draw_main(app, mut vs)
+            assert vs.node_count() > v1.node_count()
+        }
+
+        // Open/close Settings cycle keeps single Main window and restores editor focus cleanly.
+        for _ in 0u64..5u64 {
+            dispatch(mut app, .OpenSettings)
+            assert app.settings.open
+            assert app.dialog_is_open()
+            dispatch(mut app, .CloseSettings)
+            assert !app.settings.open
+            assert !app.dialog_is_open()
+            assert app.editor.focused
+        }
+    }
+}
+
+priv fn scene_on(mut app: Brouyon, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    app.on(move msg, mut cmds)
+    move cmds
+}
+
+test "initial startup focus routes typing into editor after Turn 1 draw" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-8"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let scene = ui.Scene.open<Msg>(512u64, 1060.0, 760.0)
+        let shell = ui.FakeShell {}
+
+        // Simulate Turn 1 pre-draw MainWindowChanged: must NOT prematurely clear want_focus_editor.
+        ui.dispatch_with(
+            mut scene,
+            mut app,
+            .MainWindowChanged { info: ui.WindowInfo { w: 1060.0, h: 760.0, scale: 1.0, focused: false } },
+            draw_main,
+            scene_on,
+        )
+        assert app.want_focus_editor
+
+        // Turn 1 draw publishes `note-editor` into Scene routes & authority.
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_main)
+
+        // Post-Turn-1 SyncIcons focuses `editor_focus_id()` now that `note-editor` exists.
+        ui.dispatch_with(mut scene, mut app, .SyncIcons { win: .Main }, draw_main, scene_on)
+        assert !app.want_focus_editor
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_main)
+
+        // Typing immediately (without clicking!), including Spacebar (`KeyIn.Space`), must land in `app.editor.text`.
+        scene.input_with(
+            mut app,
+            ui.Input.Commit { text: "Quick", composed: false },
+            draw_main,
+            scene_on,
+        )
+        scene.input_with(
+            mut app,
+            ui.Input.Key { key: .Space, mods: mod_none() },
+            draw_main,
+            scene_on,
+        )
+        scene.input_with(
+            mut app,
+            ui.Input.Commit { text: "capture", composed: false },
+            draw_main,
+            scene_on,
+        )
+        assert app.editor.text == "Quick capture"
+        assert app.save_due_ns is .Some(_)
+
+        // Global shortcuts like Ctrl+F must pass through `note-editor`'s `on_input` and open Find!
+        scene.input_with(
+            mut app,
+            ui.Input.Key { key: .Char { ch: 'f' }, mods: mod_ctrl() },
+            draw_main,
+            scene_on,
+        )
+        assert app.filter_open
+    }
+}
+
+test "500-note sidebar virtualizes row count and pass-through effects do not mark dirty" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, StoreGap.Noop } {
+        let dir = "/tmp/brouyon-blood-app-test-9"
+        let app = make_test_app(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+        for i in 0u64..500u64 {
+            app.notes.push(Note.new("note-${i}.md", "# Note ${i}\nBody line for item ${i}", ts))
+        }
+        app.rebuild_rows()
+        assert app.cached_rows.len() == 501u64
+
+        // Virtualized sidebar must emit only visible rows + overscan (well under 200 nodes, not 2,000+).
+        let v = ui.View.empty<Msg>(1060.0, 760.0)
+        draw_main(app, mut v)
+        assert v.node_count() < 200u64
+
+        // Sidebar wheel scrolls smoothly and clamps within bounds.
+        dispatch(mut app, .SidebarWheel { dy: 240.0, view_h: 640.0 })
+        assert app.sidebar_scroll_y == 240.0
+        let v2 = ui.View.empty<Msg>(1060.0, 760.0)
+        draw_main(app, mut v2)
+        assert v2.node_count() < 200u64
+
+        // Pass-through host effects (e.g. PollWatchers / SyncIcons) must NOT mark core_mutated = true.
+        app.pending.push(.PollWatchers)
+        let (host, _, core_mutated) = app.drain_core_effects()
+        assert !core_mutated
+        assert host.len() == 1u64
+    }
+}

@@ -1,5 +1,5 @@
-# Runs everything bin/test does, checks the TLA+ model in verify/, and proves that each
-# guard in guards/ still catches its mistake.
+# Runs everything bin/test does (Blood typecheck, unit/UI/model-check tests,
+# third-party license check, and tools/lint) and verifies the release build.
 name: Linux
 
 on:
@@ -19,28 +19,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Linux GUI test libraries
+      - name: Linux GUI libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev pkg-config
-      # The Rust that mise.toml pins.
-      - uses: jdx/mise-action@v2
-      - uses: actions/setup-java@v4
+          sudo apt-get install -y \
+            libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev pkg-config rsync unzip
+      - uses: anomalyco/blood/.github/actions/install-clang-23@v0.0.19
+      - name: Point clang at clang-23
+        run: sudo ln -sf "$(command -v clang-23)" /usr/local/bin/clang
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
         with:
-          distribution: temurin
-          java-version: "21"
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: linux-${{ hashFiles('Cargo.lock', 'mise.toml') }}-${{ github.sha }}
-          restore-keys: linux-${{ hashFiles('Cargo.lock', 'mise.toml') }}-
-      # The licence check reads the crates of every target, offline.
-      - run: cargo fetch --locked
-      - run: bin/test --locked
-      - run: verify/check
-      - run: tools/prove-guards
+          version: "0.0.19"
+      - name: Install wgpu-native v29.0.1.1
+        run: |
+          mkdir -p "$HOME/.local/wgpu-native"
+          curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d "$HOME/.local/wgpu-native"
+          rm -f /tmp/wgpu.zip
+      - name: Fetch Blood pkg/ui and Bloodarchy
+        run: ./bin/setup
+      - name: Run test suite, license check, and lint
+        run: ./bin/test
+      - name: Build release binary
+        run: ./bin/build

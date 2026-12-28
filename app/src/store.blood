@@ -1,0 +1,652 @@
+namespace brouyon
+
+pub const TRASH_DIR: str = ".trash"
+pub const NOTE_EXT: str = ".md"
+pub const TEMP_PREFIX: str = ".~"
+priv const PREVIEW_CHARS: u64 = 200u64
+
+/// Hook called between filesystem syscalls in `Store` so tests can simulate
+/// another program (e.g. Dropbox) writing or deleting files mid-save.
+/// In production the default `Noop` layer compiles away cleanly.
+pub service StoreGap default StoreGap.Noop {
+    fn tick();
+}
+
+pub layer StoreGap.Noop: StoreGap {
+    fn tick() {}
+}
+
+@derive(Eq, Show)
+pub struct Note {
+    pub id: str
+    pub title: str
+    pub preview: str
+    pub modified: std.time.Timestamp
+    pub text: str
+    pub lower_text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Saved {
+    Written
+    Changed
+}
+
+/// What became of a file that was to be removed if it still held what the user had seen.
+@derive(Copy, Eq, Show)
+pub enum Removed {
+    Gone
+    Changed
+}
+
+@derive(Eq, Show)
+pub struct Store {
+    pub dir: str
+    pub trash: str
+}
+
+pub fn Note.new(move id: str, move text: str, modified: std.time.Timestamp) -> Note {
+    let (title, preview) = first_two_content_lines(text)
+    let lower_text = std.text.lower(text)
+    Note { id: move id, title: move title, preview: move preview, modified, text: move text, lower_text: move lower_text }
+}
+
+pub fn Note.matches(note: Note, query_terms: [str]) -> bool {
+    if query_terms.len == 0u64 {
+        return true
+    }
+    for term in query_terms {
+        if !note.lower_text.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Note.found_line(note: Note, query_terms: [str]) -> Option<str> {
+    if query_terms.len == 0u64 {
+        return .None
+    }
+    let seen_title = false
+    for raw in note.text.lines() {
+        if is_fence(raw) {
+            continue
+        }
+        let cleaned = clean_line(raw)
+        if cleaned.is_empty() {
+            continue
+        }
+        if !seen_title {
+            seen_title = true
+            continue
+        }
+        let lower = std.text.lower(cleaned)
+        for term in query_terms {
+            if lower.contains(term) {
+                return .Some(take_chars(cleaned, PREVIEW_CHARS))
+            }
+        }
+    }
+    .None
+}
+
+pub fn query_terms(query: str) -> Vec<str> {
+    std.text.split_whitespace(std.text.lower(query))
+}
+
+pub fn is_fence(line: str) -> bool {
+    let trimmed = std.text.trim_start_view(line)
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < s.len() && count < max_chars {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        count += 1u64
+    }
+    s[0u64..at].clone()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_mark_byte(b: u8) -> bool {
+    b == '*' || b == '_' || b == '`' || b == '~'
+}
+
+priv fn unwrapped(s: str) -> str {
+    let n = s.len()
+    let open_end: u64 = 0u64
+    while open_end < n && is_mark_byte(s.byte(open_end)) {
+        open_end += 1u64
+    }
+    if open_end == 0u64 || open_end == n {
+        return s.clone()
+    }
+    let close_start = n
+    while close_start > open_end && is_mark_byte(s.byte(close_start - 1u64)) {
+        close_start -= 1u64
+    }
+    let close_len = n - close_start
+    if open_end != close_len {
+        return s.clone()
+    }
+    for i in 0u64..open_end {
+        if s.byte(i) != s.byte(n - 1u64 - i) {
+            return s.clone()
+        }
+    }
+    for j in open_end..close_start {
+        if is_mark_byte(s.byte(j)) {
+            return s.clone()
+        }
+    }
+    s[open_end..close_start].clone()
+}
+
+pub fn clean_line(line: str) -> str {
+    let s = line.trim()
+    let start: u64 = 0u64
+    while start < s.len() {
+        let b = s.byte(start)
+        if b == '#' || b == '>' || b == ' ' || b == '\t' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let rest = s[start..s.len()].clone()
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        rest = rest[2u64..rest.len()].clone()
+    } else {
+        let digits: u64 = 0u64
+        while digits < rest.len() && is_ascii_digit(rest.byte(digits)) {
+            digits += 1u64
+        }
+        if digits > 0u64 && digits + 1u64 < rest.len()
+            && rest.byte(digits) == '.' && rest.byte(digits + 1u64) == ' ' {
+            rest = rest[digits + 2u64..rest.len()].clone()
+        }
+    }
+    if rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+        rest = rest[4u64..rest.len()].clone()
+    }
+    let inner = unwrapped(rest.trim()).trim()
+    if inner.is_empty() {
+        return ""
+    }
+    let all_rule = true
+    for i in 0u64..inner.len() {
+        let b = inner.byte(i)
+        if b != '-' && b != '=' && b != ' ' {
+            all_rule = false
+            break
+        }
+    }
+    if all_rule { "" } else { inner }
+}
+
+priv fn first_two_content_lines(text: str) -> (str, str) {
+    let first = ""
+    let has_first = false
+    for raw in text.lines() {
+        if is_fence(raw) {
+            continue
+        }
+        let cleaned = clean_line(raw)
+        if cleaned.is_empty() {
+            continue
+        }
+        if !has_first {
+            first = move cleaned
+            has_first = true
+        } else {
+            return (move first, take_chars(cleaned, PREVIEW_CHARS))
+        }
+    }
+    (move first, "")
+}
+
+priv fn content_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        if is_fence(raw) {
+            continue
+        }
+        let cleaned = clean_line(raw)
+        if !cleaned.is_empty() {
+            out.push(move cleaned)
+        }
+    }
+    out
+}
+
+pub fn temp_name(name: str) -> str {
+    "$TEMP_PREFIX$name.tmp"
+}
+
+pub fn stem_of(id: str) -> str {
+    id.strip_suffix(NOTE_EXT) catch { NotFound { .. } => id.clone() }
+}
+
+priv fn bytes_eq_str(a: [u8], b: str) -> bool {
+    if a.len != b.len() {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn io_not_found(err: std.sys.IoError) -> bool {
+    err.kind is .NotFound
+}
+
+priv fn io_exists(err: std.sys.IoError) -> bool {
+    err.kind is .Exists
+}
+
+priv fn io_unsupported(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Invalid => true
+        .Other { code } => code == std.os.EINVAL || code == std.os.ENOSYS
+            || code == std.os.ENOTSUP || code == std.os.EPERM || code == std.os.EXDEV
+        _ => false
+    }
+}
+
+priv fn remove_ignore_missing(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if !(kind is .NotFound) {
+                fail std.sys.IoError { kind, path: ep }
+            }
+        }
+    }
+}
+
+/// Writes `text` into a brand-new `.~<name>.tmp` file (`O_EXCL`) and fsyncs it.
+/// Never overwrites an existing temp file (which could be a displaced `Taken` file).
+priv fn write_staged(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = bloodarchy.path_join(dir, temp_name(name))
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => Option.Some(std.sys.IoError { kind, path: ep })
+    }
+    let close_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => Option.Some(std.sys.IoError { kind, path: ep })
+    }
+    if move write_err is .Some(err) {
+        fail move err
+    }
+    if move close_err is .Some(err) {
+        fail move err
+    }
+    move path
+}
+
+/// Moves `from` to `to` without ever replacing an existing entry at `to`.
+/// Uses POSIX `link` + `unlink` atomically; falls back to exists-check + `rename`
+/// only when the filesystem doesn't support hard links.
+priv fn move_new(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let e = std.sys.IoError { kind, path: ep }
+            if io_unsupported(e) {
+                false
+            } else {
+                fail e
+            }
+        }
+    }
+    if linked {
+        std.sys.Fs.remove(from)?
+        return
+    }
+    if std.sys.Fs.exists(to)? {
+        fail std.sys.IoError { kind: .Exists, path: to.clone() }
+    }
+    std.sys.Fs.rename(from, to)?
+}
+
+priv fn move_to_free_name(from: str, dir: str, stem: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidate = "$stem$NOTE_EXT"
+    let n: u64 = 2u64
+    loop {
+        let target = bloodarchy.path_join(dir, candidate)
+        let moved = try {
+            move_new(from, target)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                let e = std.sys.IoError { kind, path: ep }
+                if io_exists(e) {
+                    false
+                } else {
+                    fail e
+                }
+            }
+        }
+        if moved {
+            return candidate
+        }
+        candidate = "$stem-$n$NOTE_EXT"
+        n += 1u64
+    }
+}
+
+/// Rescues any leftover `.~<name>.tmp` file (from an earlier failed syscall)
+/// into a regular note before reusing that temp path.
+priv fn keep_stale(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = bloodarchy.path_join(dir, temp_name(name))
+    try {
+        let _ = move_to_free_name(temp, dir, stem_of(name))?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if !(kind is .NotFound) {
+                fail std.sys.IoError { kind, path: ep }
+            }
+        }
+    }
+}
+
+priv fn drop_if_seen(taken_path: str, seen_a: str, seen_b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(taken_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if held is .Some(bytes) {
+        if bytes_eq_str(bytes.view_of(), seen_a) || bytes_eq_str(bytes.view_of(), seen_b) {
+            std.sys.Fs.remove(taken_path)?
+            return true
+        }
+    }
+    false
+}
+
+/// Atomic single-writer write (used for `config.toml`).
+pub fn write_atomically(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try remove_ignore_missing(bloodarchy.path_join(dir, temp_name(name)))
+    let staged = write_staged(dir, name, text)?
+    let done = false
+    defer {
+        if !done {
+            let _ = try std.sys.Fs.remove(staged)
+        }
+    }
+    std.sys.Fs.rename(staged, bloodarchy.path_join(dir, name))?
+    done = true
+}
+
+pub fn Store.open(dir: NotesDir) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trash = bloodarchy.path_join(dir.path, TRASH_DIR)
+    std.sys.Fs.make_dir_all(trash)?
+    Store { dir: dir.path.clone(), trash }
+}
+
+pub fn Store.folders(s: Store) -> Vec<str> {
+    [s.dir.clone(), s.trash.clone()]
+}
+
+pub fn Store.list(s: Store) -> Vec<Note> needs { std.sys.Fs } fails { std.sys.IoError } {
+    scan_dir(s.dir)?
+}
+
+pub fn Store.list_trash(s: Store) -> Vec<Note> needs { std.sys.Fs } fails { std.sys.IoError } {
+    scan_dir(s.trash)?
+}
+
+pub fn Store.read(s: Store, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(bloodarchy.path_join(s.dir, id))?
+}
+
+pub fn Store.read_trashed(s: Store, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(bloodarchy.path_join(s.trash, id))?
+}
+
+pub fn Store.modified(s: Store, id: str) -> std.time.Timestamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(bloodarchy.path_join(s.dir, id))?
+    st.modified
+}
+
+pub fn Store.create(s: Store, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dt = local_datetime(std.sys.Clock.wall())
+    let stem = format_note_stem(dt)
+    let staged = write_staged(s.dir, stem, text)?
+    let done = false
+    defer {
+        if !done {
+            let _ = try std.sys.Fs.remove(staged)
+        }
+    }
+    let id = move_to_free_name(staged, s.dir, stem)?
+    done = true
+    id
+}
+
+/// Atomically replaces a note's contents with `text`, unless its file holds
+/// something other than `loaded` (what the user last read or wrote).
+/// Uses `renameat2(RENAME_EXCHANGE)` so concurrent writes between the look and
+/// the swap are detected and put back intact.
+pub fn Store.save(s: Store, id: str, loaded: str, text: str) -> Saved needs { std.sys.Fs, StoreGap } fails { std.sys.IoError } {
+    let target = bloodarchy.path_join(s.dir, id)
+    keep_stale(s.dir, id)?
+    let staged = write_staged(s.dir, id, text)?
+    let keep_staged = false
+    defer {
+        if !keep_staged {
+            let _ = try std.sys.Fs.remove(staged)
+        }
+    }
+
+    // First look: leave an already-changed file completely untouched.
+    let pre: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(target)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                Option.None
+            } else {
+                fail std.sys.IoError { kind, path: ep }
+            }
+        }
+    }
+    if pre is .Some(held) {
+        if bytes_eq_str(held.view_of(), text) {
+            return .Written
+        }
+        if !bytes_eq_str(held.view_of(), loaded) {
+            return .Changed
+        }
+    }
+
+    StoreGap.tick()
+
+    // Atomic exchange: `staged` moves into `target` and the previous `target`
+    // moves out to `staged` (unreachable by others).
+    let took = try {
+        std.sys.Fs.exchange(staged, target)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let e = std.sys.IoError { kind, path: ep }
+            if io_not_found(e) {
+                StoreGap.tick()
+                move_new(staged, target)?
+                keep_staged = true
+                return .Written
+            }
+            if io_unsupported(e) {
+                std.sys.Fs.rename(staged, target)?
+                keep_staged = true
+                return .Written
+            }
+            fail e
+        }
+    }
+    let _ = took
+    // From here `staged` holds the displaced file (`Taken`), not our scratch bytes!
+    keep_staged = true
+
+    if drop_if_seen(staged, loaded, text)? {
+        return .Written
+    }
+
+    // Displaced file held unseen content! Put it back via atomic exchange.
+    StoreGap.tick()
+    let swapped_back = try {
+        std.sys.Fs.exchange(staged, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    StoreGap.tick()
+
+    let still_unseen = if swapped_back {
+        !drop_if_seen(staged, loaded, text)?
+    } else {
+        true
+    }
+    if still_unseen {
+        let _ = move_to_free_name(staged, s.dir, stem_of(id))?
+    }
+    .Changed
+}
+
+pub fn Store.remove_unchanged(s: Store, id: str, loaded: str) -> Removed needs { std.sys.Fs, StoreGap } fails { std.sys.IoError } {
+    remove_if_holds(s.dir, id, loaded)?
+}
+
+pub fn Store.trash(s: Store, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    move_to_free_name(bloodarchy.path_join(s.dir, id), s.trash, stem_of(id))?
+}
+
+pub fn Store.restore(s: Store, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    move_to_free_name(bloodarchy.path_join(s.trash, id), s.dir, stem_of(id))?
+}
+
+pub fn Store.purge(s: Store, id: str, shown: str) -> Removed needs { std.sys.Fs, StoreGap } fails { std.sys.IoError } {
+    remove_if_holds(s.trash, id, shown)?
+}
+
+pub fn Store.empty_trash(s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trashed = s.list_trash()?
+    for note in trashed {
+        remove_ignore_missing(bloodarchy.path_join(s.trash, note.id))?
+    }
+}
+
+priv fn remove_if_holds(dir: str, name: str, expected: str) -> Removed needs { std.sys.Fs, StoreGap } fails { std.sys.IoError } {
+    let target = bloodarchy.path_join(dir, name)
+    let held: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(target)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                return .Gone
+            }
+            fail std.sys.IoError { kind, path: ep }
+        }
+    }
+    if held is .Some(bytes) {
+        if !bytes_eq_str(bytes.view_of(), expected) {
+            return .Changed
+        }
+    }
+
+    StoreGap.tick()
+    keep_stale(dir, name)?
+    let temp = bloodarchy.path_join(dir, temp_name(name))
+    let took = try {
+        move_new(target, temp)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                return .Gone
+            }
+            fail std.sys.IoError { kind, path: ep }
+        }
+    }
+    let _ = took
+
+    if drop_if_seen(temp, expected, expected)? {
+        return .Gone
+    }
+
+    StoreGap.tick()
+    let _ = move_to_free_name(temp, dir, stem_of(name))?
+    .Changed
+}
+
+priv fn note_comes_before(a: Note, b: Note) -> bool {
+    if a.modified.ns != b.modified.ns {
+        return a.modified.ns > b.modified.ns
+    }
+    std.text.cmp(a.id, b.id) is .Greater
+}
+
+priv fn sort_notes_desc(mut notes: Vec<Note>) {
+    let n = notes.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && note_comes_before(notes[j], notes[j - 1u64]) {
+            notes.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn scan_dir(dir: str) -> Vec<Note> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let notes: Vec<Note> = []
+    for entry in entries {
+        let id = entry.name
+        if id.starts_with(".") || !id.ends_with(NOTE_EXT) {
+            continue
+        }
+        let full = bloodarchy.path_join(dir, id)
+        let st = try {
+            std.sys.Fs.stat(full)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if !(st.kind is .File) {
+            continue
+        }
+        let text = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        notes.push(Note.new(id.clone(), move text, st.modified))
+    }
+    sort_notes_desc(mut notes)
+    notes
+}

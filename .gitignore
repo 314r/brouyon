@@ -1,4 +1,6 @@
-/target
+/.blood/
+/pkg/
+/target/
 /pkgbuild/pkg/
 /pkgbuild/src/
 *.pkg.tar.*

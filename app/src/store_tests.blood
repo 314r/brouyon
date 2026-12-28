@@ -1,0 +1,177 @@
+namespace brouyon
+
+priv fn make_test_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = "/tmp/brouyon-blood-test-$tag-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "store creates trash dir and writes exact UTF-8 md files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = Store.open(NotesDir.new("/notes"))?
+        assert store.list()?.len() == 0u64
+        assert std.sys.Fs.exists("/notes/.trash")?
+
+        let id = store.create("# Héllo\n\nwörld")?
+        assert id.ends_with(".md")
+        assert store.read(id)? == "# Héllo\n\nwörld"
+
+        let notes = store.list()?
+        assert notes.len() == 1u64
+        assert notes[0u64].id == id
+        assert notes[0u64].title == "Héllo"
+        assert notes[0u64].preview == "wörld"
+    }
+}
+
+test "notes created in the same second get distinct filenames" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = Store.open(NotesDir.new("/notes"))?
+        let a = store.create("one")?
+        let b = store.create("two")?
+        let c = store.create("three")?
+        assert a != b
+        assert b != c
+        assert a != c
+        assert store.list()?.len() == 3u64
+    }
+}
+
+test "saving leaves externally changed files alone and revives deleted files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StoreGap.Noop } {
+        let store = Store.open(NotesDir.new("/notes"))?
+        let id = store.create("as loaded")?
+
+        std.sys.Fs.write(bloodarchy.path_join("/notes", id), std.bytes.of_str("changed elsewhere"))?
+        assert store.save(id, "as loaded", "typed here")? == .Changed
+        assert store.read(id)? == "changed elsewhere"
+
+        std.sys.Fs.remove(bloodarchy.path_join("/notes", id))?
+        assert store.save(id, "as loaded", "typed here")? == .Written
+        assert store.read(id)? == "typed here"
+    }
+}
+
+test "invalid UTF-8 files are ignored on list and never overwritten on save" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StoreGap.Noop } {
+        let store = Store.open(NotesDir.new("/notes"))?
+        let id = store.create("as loaded")?
+        std.sys.Fs.write(bloodarchy.path_join("/notes", id), [0xFFu8, 0xFEu8, 0x00u8])?
+        assert store.list()?.len() == 0u64
+        assert store.save(id, "as loaded", "typed here")? == .Changed
+        let raw = std.sys.Fs.read(bloodarchy.path_join("/notes", id))?
+        assert raw.len() == 3u64 && raw[0u64] == 0xFFu8
+    }
+}
+
+test "emptying and purging respect unseen external changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StoreGap.Noop } {
+        let store = Store.open(NotesDir.new("/notes"))?
+        let id = store.create("as loaded")?
+        std.sys.Fs.write(bloodarchy.path_join("/notes", id), std.bytes.of_str("theirs"))?
+        assert store.remove_unchanged(id, "as loaded")? == .Changed
+        assert store.read(id)? == "theirs"
+        assert store.remove_unchanged(id, "theirs")? == .Gone
+        assert store.list()?.len() == 0u64
+
+        let id2 = store.create("bin me")?
+        let trashed = store.trash(id2)?
+        assert store.list()?.len() == 0u64
+        assert store.list_trash()?.len() == 1u64
+        std.sys.Fs.write(bloodarchy.path_join("/notes/.trash", trashed), std.bytes.of_str("edited in trash"))?
+        assert store.purge(trashed, "bin me")? == .Changed
+        assert store.read_trashed(trashed)? == "edited in trash"
+        let restored = store.restore(trashed)?
+        assert store.read(restored)? == "edited in trash"
+        assert store.list_trash()?.len() == 0u64
+    }
+}
+
+priv layer InjectAtMarker(marker: str, target: str, text: str): StoreGap needs { std.sys.Fs } {
+    fn tick() {
+        let done = std.sys.Fs.exists(marker) ?? false
+        if !done {
+            let _ = try std.sys.Fs.write(marker, std.bytes.of_str("1"))
+            let _ = try std.sys.Fs.write(target, std.bytes.of_str(text))
+        }
+    }
+}
+
+priv layer InjectTwice(marker1: str, marker2: str, target: str, text1: str, text2: str): StoreGap needs { std.sys.Fs } {
+    fn tick() {
+        let done1 = std.sys.Fs.exists(marker1) ?? false
+        if !done1 {
+            let _ = try std.sys.Fs.write(marker1, std.bytes.of_str("1"))
+            let _ = try std.sys.Fs.write(target, std.bytes.of_str(text1))
+            return
+        }
+        let done2 = std.sys.Fs.exists(marker2) ?? false
+        if !done2 {
+            let _ = try std.sys.Fs.write(marker2, std.bytes.of_str("1"))
+            let _ = try std.sys.Fs.write(target, std.bytes.of_str(text2))
+        }
+    }
+}
+
+test "real filesystem atomic exchange puts back a file changed between look and swap" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = make_test_dir("gap-exchange")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let store = Store.open(NotesDir.new(dir))?
+        let id = store.create("as loaded")?
+        let target = bloodarchy.path_join(dir, id)
+        let marker = bloodarchy.path_join(dir, ".gap1")
+
+        provide { InjectAtMarker(marker, target, "theirs") } {
+            assert store.save(id, "as loaded", "typed here")? == .Changed
+        }
+        assert store.read(id)? == "theirs"
+        let notes = store.list()?
+        assert notes.len() == 1u64
+    }
+}
+
+test "real filesystem atomic exchange keeps a second external change during swap-back" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = make_test_dir("gap-exchange-2")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let store = Store.open(NotesDir.new(dir))?
+        let id = store.create("as loaded")?
+        let target = bloodarchy.path_join(dir, id)
+        let m1 = bloodarchy.path_join(dir, ".gap1")
+        let m2 = bloodarchy.path_join(dir, ".gap2")
+
+        provide { InjectTwice(m1, m2, target, "theirs", "theirs again") } {
+            assert store.save(id, "as loaded", "typed here")? == .Changed
+        }
+        assert store.read(id)? == "theirs"
+        let notes = store.list()?
+        assert notes.len() == 2u64
+        let saw_again = false
+        for note in notes {
+            if note.text == "theirs again" { saw_again = true }
+        }
+        assert saw_again
+    }
+}
+
+test "search matches all terms case-insensitively and finds matching preview line" {
+    let note = Note.new(
+        "a.md",
+        "# Weekend ideas\n\nWalk to the old mill\nBuy bread at the bakery\n",
+        std.time.Timestamp { ns: 0i64 },
+    )
+    assert note.title == "Weekend ideas"
+    assert note.preview == "Walk to the old mill"
+    let ts = query_terms("  BAKERY   walk ")
+    assert note.matches(ts.view_of())
+    assert note.found_line(ts.view_of()) == .Some("Walk to the old mill")
+
+    let ts2 = query_terms("bakery")
+    assert note.found_line(ts2.view_of()) == .Some("Buy bread at the bakery")
+
+    let ts3 = query_terms("bakery missing")
+    assert !note.matches(ts3.view_of())
+}

@@ -1,0 +1,276 @@
+namespace brouyon
+
+@derive(Eq, Show)
+pub struct ListEdit {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+pub fn ListEdit.moved(e: ListEdit, offset: u64) -> u64 {
+    if offset >= e.end {
+        offset - (e.end - e.start) + e.text.len()
+    } else if offset <= e.start {
+        offset
+    } else {
+        e.start + e.text.len()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ListMarker {
+    Bullet { ch: u8 }
+    Number { value: u64, delim: u8 }
+}
+
+priv fn ListMarker.next_str(m: ListMarker) -> str {
+    match m {
+        .Bullet { ch } => {
+            let s = std.text.with_capacity(2u64)
+            if ch < 128u8 { s.push_byte(ch) }
+            s.push(" ")
+            s
+        }
+        .Number { value, delim } => {
+            let next_num = if value < std.u64.MAX { value + 1u64 } else { value }
+            let d = if delim == ')' { ")" } else { "." }
+            "$next_num$d "
+        }
+    }
+}
+
+priv struct ListItem {
+    indent: str
+    marker: ListMarker
+    after_marker: u64
+    has_task: bool
+    task_mark_offset: u64
+    task_ticked: bool
+    content: str
+}
+
+priv fn ListItem.next_prefix(it: ListItem) -> str {
+    let m = it.marker.next_str()
+    if it.has_task {
+        "${it.indent}${m}[ ] "
+    } else {
+        "${it.indent}${m}"
+    }
+}
+
+pub fn indent_of_line(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    line[0u64..i].clone()
+}
+
+priv fn is_thematic_rule(s: str) -> bool {
+    let first: u8 = 0u8
+    let count: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        if count == 0u64 {
+            if b != '-' && b != '*' && b != '_' {
+                return false
+            }
+            first = b
+            count = 1u64
+        } else {
+            if b != first {
+                return false
+            }
+            count += 1u64
+        }
+    }
+    count >= 3u64
+}
+
+priv fn parse_list_item(line: str) -> Option<ListItem> {
+    let indent = indent_of_line(line)
+    let rest = line[indent.len()..line.len()].clone()
+    if rest.is_empty() || is_thematic_rule(rest) {
+        return .None
+    }
+    let b0 = rest.byte(0u64)
+    let (marker, marker_len): (ListMarker, u64) = if b0 == '-' || b0 == '*' || b0 == '+' {
+        (.Bullet { ch: b0 }, 1u64)
+    } else if b0 >= '0' && b0 <= '9' {
+        let digits: u64 = 0u64
+        while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' {
+            digits += 1u64
+        }
+        if digits == 0u64 || digits > 9u64 || digits >= rest.len() {
+            return .None
+        }
+        let delim = rest.byte(digits)
+        if delim != '.' && delim != ')' {
+            return .None
+        }
+        let num = std.text.parse_u64(rest[0u64..digits].clone()) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        (.Number { value: num, delim }, digits + 1u64)
+    } else {
+        return .None
+    }
+
+    if marker_len >= rest.len() || rest.byte(marker_len) != ' ' {
+        return .None
+    }
+    let after = rest[marker_len + 1u64..rest.len()].clone()
+    let after_marker = indent.len() + marker_len + 1u64
+
+    let has_task = false
+    let task_mark_offset: u64 = 0u64
+    let task_ticked = false
+    let content = after.clone()
+
+    if after.len() >= 3u64 {
+        let prefix3 = after[0u64..3u64].clone()
+        let valid_box = prefix3 == "[ ]" || prefix3 == "[x]" || prefix3 == "[X]"
+        let boundary_ok = after.len() == 3u64 || after.byte(3u64) == ' '
+        if valid_box && boundary_ok {
+            has_task = true
+            task_mark_offset = after_marker + 1u64
+            task_ticked = prefix3 != "[ ]"
+            let tail = after[3u64..after.len()].clone()
+            let skip: u64 = 0u64
+            while skip < tail.len() && tail.byte(skip) == ' ' {
+                skip += 1u64
+            }
+            content = tail[skip..tail.len()].clone()
+        }
+    }
+
+    .Some(ListItem {
+        indent
+        marker
+        after_marker
+        has_task
+        task_mark_offset
+        task_ticked
+        content
+    })
+}
+
+priv fn in_fenced_code(before: str) -> bool {
+    let fences: u64 = 0u64
+    for line in before.lines() {
+        if is_fence(line) {
+            fences += 1u64
+        }
+    }
+    (fences % 2u64) == 1u64
+}
+
+priv fn line_span_at(text: str, offset: u64) -> (u64, str) {
+    let clamped = if offset > text.len() { text.len() } else { offset }
+    let before = text[0u64..clamped].clone()
+    let start = try {
+        before.rfind("\n")? + 1u64
+    } catch {
+        NotFound { .. } => 0u64
+    }
+    let after = text[clamped..text.len()].clone()
+    let end = try {
+        clamped + after.find("\n")?
+    } catch {
+        NotFound { .. } => text.len()
+    }
+    let raw = text[start..end].clone()
+    let stripped = if raw.len() > 0u64 && raw.byte(raw.len() - 1u64) == '\r' {
+        raw[0u64..raw.len() - 1u64].clone()
+    } else {
+        raw
+    }
+    (start, stripped)
+}
+
+priv fn find_parent_item(text: str, line_start: u64, indent_len: u64) -> Option<ListItem> {
+    let lines = text[0u64..line_start].clone().lines()
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = lines[i]
+        if line.trim().is_empty() {
+            return .None
+        }
+        if parse_list_item(line) is .Some(above) {
+            if above.indent.len() < indent_len {
+                return .Some(move above)
+            }
+        }
+    }
+    .None
+}
+
+/// Computes the smart list continuation / outdent edit right after the editor
+/// has inserted a newline (and carried leading indent) at `cursor`.
+pub fn list_after_enter(text: str, cursor: u64) -> Option<ListEdit> {
+    let (new_start, current_line) = line_span_at(text, cursor)
+    if new_start == 0u64 {
+        return .None
+    }
+    if !text[new_start..cursor].clone().trim().is_empty() {
+        return .None
+    }
+    let (above_start, above) = line_span_at(text, new_start - 1u64)
+    if in_fenced_code(text[0u64..above_start].clone()) {
+        return .None
+    }
+    let .Some(it) = parse_list_item(above) else {
+        return .None
+    }
+    let rel = cursor - new_start
+    let rest = if rel <= current_line.len() {
+        current_line[rel..current_line.len()].clone()
+    } else {
+        ""
+    }
+    if it.content.trim().is_empty() && rest.trim().is_empty() {
+        let replacement = match find_parent_item(text, above_start, it.indent.len()) {
+            .Some(outer) => outer.next_prefix()
+            .None => ""
+        }
+        return .Some(ListEdit { start: above_start, end: cursor, text: replacement })
+    }
+    .Some(ListEdit { start: new_start, end: cursor, text: it.next_prefix() })
+}
+
+/// Computes the `Ctrl+Enter` task toggle edit on the line containing `cursor`.
+pub fn list_toggle_task(text: str, cursor: u64) -> Option<ListEdit> {
+    let (start, line) = line_span_at(text, cursor)
+    if in_fenced_code(text[0u64..start].clone()) || is_fence(line) {
+        return .None
+    }
+    match parse_list_item(line) {
+        .Some(it) => {
+            if it.has_task {
+                let mark = start + it.task_mark_offset
+                .Some(ListEdit {
+                    start: mark
+                    end: mark + 1u64
+                    text: if it.task_ticked { " " } else { "x" }
+                })
+            } else {
+                let at = start + it.after_marker
+                .Some(ListEdit { start: at, end: at, text: "[ ] " })
+            }
+        }
+        .None => {
+            let at = start + indent_of_line(line).len()
+            .Some(ListEdit { start: at, end: at, text: "- [ ] " })
+        }
+    }
+}

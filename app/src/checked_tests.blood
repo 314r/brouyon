@@ -1,0 +1,21 @@
+namespace brouyon
+
+test "a notes folder is never relative" {
+    let cases = ["", "~", "Notes", "../Notes"]
+    for dir in cases {
+        let nd = NotesDir.new(dir)
+        assert nd.path.starts_with("/")
+    }
+    assert NotesDir.new("/srv/notes").path == "/srv/notes"
+    assert NotesDir.new("/srv/notes/").path == "/srv/notes"
+}
+
+test "idle delay handles bounds, fractions, and invalid inputs" {
+    assert IdleDelay.from_minutes(0.0) is .None
+    assert IdleDelay.from_minutes(-3.0) is .None
+    assert IdleDelay.from_minutes(std.f64.NAN) is .None
+    assert IdleDelay.from_minutes(std.f64.INFINITY) is .None
+    assert IdleDelay.from_minutes(0.5) == .Some(IdleDelay { secs: 30u64 })
+    assert IdleDelay.from_minutes(1e-9) == .Some(IdleDelay { secs: 1u64 })
+    assert IdleDelay.from_minutes(1e300) == .Some(IdleDelay { secs: IDLE_MAX_SECS })
+}

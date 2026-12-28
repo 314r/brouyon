@@ -1,17 +1,28 @@
 # Built from this checkout rather than a release tarball. Keep pkgver in step with
-# Cargo.toml.
+# app/package.blood.
 pkgname=brouyon
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Quick-capture markdown notes for Omarchy'
 arch=('x86_64')
 url='https://github.com/314r/brouyon'
 license=('MIT')
-# Loaded at run time for Wayland, X11, keyboard and Vulkan; fontconfig answers
-# which font is current, and the portal is the folder picker.
-depends=('libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader' 'fontconfig' 'xdg-desktop-portal')
-# No rust or cargo here: Rust comes from mise.toml, and makepkg -s would otherwise
-# install a second copy system-wide.
+# Linked by Blood's pkg/ui (Wayland/X11, keyboard, Vulkan via wgpu-native, FreeType,
+# HarfBuzz, fontconfig); zenity and xdg-utils handle the folder picker and Open folder.
+depends=(
+  'wayland'
+  'libxkbcommon'
+  'libxcb'
+  'freetype2'
+  'harfbuzz'
+  'fontconfig'
+  'vulkan-icd-loader'
+  'zenity'
+  'xdg-utils'
+)
+# Blood v0.0.19 (~/.blood/bin/blood) and wgpu-native v29 (~/.local/wgpu-native or
+# WGPU_NATIVE_PREFIX) are provided by the user's toolchain setup.
+makedepends=('clang' 'git' 'rsync')
 # Keeps makepkg's LTO flags away from the build, and skips a debug package nobody installs.
 options=('!lto' '!debug')
 source=()
@@ -24,7 +35,7 @@ build() {
 
 package() {
   cd "$startdir/.."
-  install -Dm755 target/release/brouyon "$pkgdir/usr/bin/brouyon"
+  install -Dm755 target/brouyon "$pkgdir/usr/bin/brouyon"
   install -Dm644 LICENSE THIRD-PARTY-LICENSES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
   install -Dm644 "$startdir/brouyon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/brouyon.svg"
   install -Dm644 "$startdir/brouyon.desktop" "$pkgdir/usr/share/applications/brouyon.desktop"

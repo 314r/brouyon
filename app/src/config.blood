@@ -1,0 +1,347 @@
+namespace brouyon
+
+pub const DEFAULT_IDLE_MINUTES: f64 = 5.0
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Omarchy
+    Light
+    Dark
+}
+
+pub fn ThemeMode.key(m: ThemeMode) -> str {
+    match m {
+        .Omarchy => "omarchy"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn ThemeMode.parse(s: str) -> Option<ThemeMode> {
+    if s == "omarchy" { .Some(.Omarchy) }
+    else if s == "light" { .Some(.Light) }
+    else if s == "dark" { .Some(.Dark) }
+    else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CopyFormat {
+    Markdown
+    Text
+}
+
+pub const ALL_COPY_FORMATS: [CopyFormat; 2] = [.Markdown, .Text]
+
+pub fn CopyFormat.key(f: CopyFormat) -> str {
+    match f {
+        .Markdown => "markdown"
+        .Text => "text"
+    }
+}
+
+pub fn CopyFormat.label(f: CopyFormat) -> str {
+    match f {
+        .Markdown => "Markdown"
+        .Text => "text"
+    }
+}
+
+pub fn CopyFormat.parse(s: str) -> Option<CopyFormat> {
+    if s == "markdown" { .Some(.Markdown) }
+    else if s == "text" { .Some(.Text) }
+    else { .None }
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub path: str
+    pub default_notes_dir: NotesDir
+    pub notes_dir: NotesDir
+    pub idle: Option<IdleDelay>
+    pub theme: ThemeMode
+    pub text_percent: bloodarchy.TextPercent
+    pub copy_as: CopyFormat
+}
+
+priv struct FileConfig {
+    idle_minutes: Option<f64> = .None
+    notes_dir: Option<str> = .None
+    theme: Option<ThemeMode> = .None
+    text_percent: Option<u32> = .None
+    copy_as: Option<CopyFormat> = .None
+}
+
+pub fn Config.load() -> (Config, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let home = bloodarchy.home_dir()
+    let cfg_path = bloodarchy.path_join(bloodarchy.xdg_dir("XDG_CONFIG_HOME", ".config", home), "brouyon/config.toml")
+    let data_home = bloodarchy.xdg_dir("XDG_DATA_HOME", ".local/share", home)
+    Config.load_from(cfg_path, data_home, home)
+}
+
+pub fn Config.load_from(path: str, data_home: str, home: str) -> (Config, Option<str>) needs { std.sys.Fs } {
+    let (file, problem) = read_file_config(path)
+    (Config.resolve(move file, path, data_home, home), move problem)
+}
+
+pub fn Config.for_test(notes_dir: str) -> Config {
+    let nd = NotesDir.new(notes_dir)
+    Config {
+        path: bloodarchy.path_join(notes_dir, ".settings/config.toml")
+        default_notes_dir: nd.clone()
+        notes_dir: nd
+        idle: IdleDelay.from_minutes(DEFAULT_IDLE_MINUTES)
+        theme: .Omarchy
+        text_percent: bloodarchy.TextPercent.default_val()
+        copy_as: .Markdown
+    }
+}
+
+priv fn Config.resolve(move file: FileConfig, path: str, data_home: str, home: str) -> Config {
+    let default_notes_dir = NotesDir.new(bloodarchy.path_join(data_home, "brouyon"))
+    let notes_dir = match move file.notes_dir {
+        .Some(dir) if !dir.is_empty() => {
+            if dir == "~" {
+                NotesDir.new(home)
+            } else if dir.starts_with("~/") {
+                let rest = dir[2u64..dir.len()].clone()
+                let trimmed = trim_leading_slashes(rest)
+                NotesDir.new(bloodarchy.path_join(home, trimmed))
+            } else if dir.starts_with("/") {
+                NotesDir.new(dir)
+            } else {
+                NotesDir.new(bloodarchy.path_join(home, dir))
+            }
+        }
+        _ => default_notes_dir.clone()
+    }
+    let minutes = match file.idle_minutes {
+        .Some(m) if std.f64.is_finite(m) && m >= 0.0 => m
+        _ => DEFAULT_IDLE_MINUTES
+    }
+    let text_percent = match file.text_percent {
+        .Some(p) => bloodarchy.TextPercent.nearest(p)
+        .None => bloodarchy.TextPercent.default_val()
+    }
+    Config {
+        path: path.clone()
+        default_notes_dir
+        notes_dir
+        idle: IdleDelay.from_minutes(minutes)
+        theme: file.theme ?? .Omarchy
+        text_percent
+        copy_as: file.copy_as ?? .Markdown
+    }
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == '/' {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+pub fn Config.rem_px(c: Config, desktop_text_scale: bloodarchy.TextScale) -> f32 {
+    bloodarchy.rem_px(desktop_text_scale, c.text_percent)
+}
+
+pub fn Config.set_theme(mut c: Config, theme: ThemeMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.theme = theme
+    save_setting_str(c.path, "theme", theme.key())?
+}
+
+pub fn Config.set_text_percent(mut c: Config, percent: bloodarchy.TextPercent) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.text_percent = percent
+    save_setting_raw(c.path, "text_percent", "${percent.value}")?
+}
+
+pub fn Config.set_copy_as(mut c: Config, format: CopyFormat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.copy_as = format
+    save_setting_str(c.path, "copy_as", format.key())?
+}
+
+pub fn Config.set_idle(mut c: Config, idle: Option<IdleDelay>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.idle = idle
+    let raw = match idle {
+        .None => "0"
+        .Some(d) => {
+            if d.secs % 60u64 == 0u64 {
+                "${d.secs / 60u64}"
+            } else {
+                format_minutes_float(d.secs)
+            }
+        }
+    }
+    save_setting_raw(c.path, "idle_minutes", raw)?
+}
+
+pub fn Config.set_notes_dir(mut c: Config, dir: Option<NotesDir>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match dir {
+        .Some(d) => {
+            c.notes_dir = d.clone()
+            save_setting_str(c.path, "notes_dir", d.path)?
+        }
+        .None => {
+            c.notes_dir = c.default_notes_dir.clone()
+            delete_setting(c.path, "notes_dir")?
+        }
+    }
+}
+
+priv fn format_minutes_float(secs: u64) -> str {
+    let mins = secs.to_f64() / 60.0
+    std.text.show(mins)
+}
+
+priv fn parse_file_config_strict(contents: str) -> Result<FileConfig, str> {
+    if contents.trim().is_empty() {
+        return .Ok(FileConfig {})
+    }
+    let doc = try {
+        toml.parse_with(contents, .V1_1)?
+    } catch {
+        toml.Error { line, col, msg, .. } => return .Err("line $line:$col: $msg")
+    }
+    let out = FileConfig {}
+    match doc {
+        .Table { entries } => {
+            for entry in entries {
+                if entry.key == "idle_minutes" {
+                    match entry.value {
+                        .Float { v } => out.idle_minutes = .Some(v)
+                        .Int { v } => out.idle_minutes = .Some(v.to_f64())
+                        _ => return .Err("idle_minutes must be a number")
+                    }
+                } else if entry.key == "notes_dir" {
+                    match entry.value {
+                        .Str { v } => out.notes_dir = .Some(v.clone())
+                        _ => return .Err("notes_dir must be a string")
+                    }
+                } else if entry.key == "theme" {
+                    match entry.value {
+                        .Str { v } => {
+                            if ThemeMode.parse(v) is .Some(tm) {
+                                out.theme = .Some(tm)
+                            } else {
+                                return .Err("unknown theme \"$v\" (expected omarchy, light, or dark)")
+                            }
+                        }
+                        _ => return .Err("theme must be a string")
+                    }
+                } else if entry.key == "text_percent" {
+                    match entry.value {
+                        .Int { v } => {
+                            if v < 0i64 || v > 4294967295i64 {
+                                return .Err("text_percent out of range")
+                            }
+                            out.text_percent = .Some(v.to_u32())
+                        }
+                        _ => return .Err("text_percent must be an integer")
+                    }
+                } else if entry.key == "copy_as" {
+                    match entry.value {
+                        .Str { v } => {
+                            if CopyFormat.parse(v) is .Some(cf) {
+                                out.copy_as = .Some(cf)
+                            } else {
+                                return .Err("unknown copy_as \"$v\" (expected markdown or text)")
+                            }
+                        }
+                        _ => return .Err("copy_as must be a string")
+                    }
+                } else {
+                    return .Err("unknown setting \"${entry.key}\"")
+                }
+            }
+        }
+        _ => return .Err("expected a TOML table")
+    }
+    .Ok(move out)
+}
+
+priv fn read_file_config(path: str) -> (FileConfig, Option<str>) needs { std.sys.Fs } {
+    let contents = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return (FileConfig {}, .None)
+            }
+            return (FileConfig {}, .Some(unreadable(path, bloodarchy.io_kind_label(kind))))
+        }
+        std.Malformed { .. } => {
+            return (FileConfig {}, .Some(unreadable(path, "invalid UTF-8")))
+        }
+    }
+    match parse_file_config_strict(contents) {
+        .Ok(file) => (move file, .None)
+        .Err(reason) => (FileConfig {}, .Some(unreadable(path, reason)))
+    }
+}
+
+priv fn unreadable(path: str, reason: str) -> str {
+    "Can't read $path: $reason. Using the default settings."
+}
+
+priv enum ConfigEdit {
+    SetRaw { key: str, value: str }
+    SetStr { key: str, value: str }
+    Delete { key: str }
+}
+
+priv fn save_setting_raw(cfg_path: str, key: str, raw_value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_setting_apply(cfg_path, .SetRaw { key: key.clone(), value: raw_value.clone() })?
+}
+
+priv fn save_setting_str(cfg_path: str, key: str, str_value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_setting_apply(cfg_path, .SetStr { key: key.clone(), value: str_value.clone() })?
+}
+
+priv fn delete_setting(cfg_path: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_setting_apply(cfg_path, .Delete { key: key.clone() })?
+}
+
+priv fn save_setting_apply(
+    cfg_path: str,
+    edit: ConfigEdit,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real_path = std.sys.Fs.resolve(cfg_path) catch {
+        std.sys.IoError { .. } => cfg_path.clone()
+    }
+    let contents = try {
+        std.sys.Fs.read_text(real_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                ""
+            } else {
+                fail std.sys.IoError { kind, path: ep }
+            }
+        }
+        std.Malformed { .. } => {
+            fail std.sys.IoError { kind: .Invalid, path: cfg_path.clone() }
+        }
+    }
+    // Never replace a file that Brouyon cannot already parse strictly.
+    if parse_file_config_strict(contents) is .Err(_) {
+        fail std.sys.IoError { kind: .Invalid, path: cfg_path.clone() }
+    }
+    let updated = try {
+        match edit {
+            .SetRaw { key, value } => toml.set_value_with(contents, key, value, .V1_1)?
+            .SetStr { key, value } => toml.set_string_with(contents, key, value, .V1_1)?
+            .Delete { key } => toml.delete_path_with(contents, key, true, .V1_1)?
+        }
+    } catch {
+        toml.EditError.Parse { .. } => fail std.sys.IoError { kind: .Invalid, path: cfg_path.clone() }
+        toml.EditError.NotFound { .. } => fail std.sys.IoError { kind: .Invalid, path: cfg_path.clone() }
+        toml.EditError.Conflict { .. } => fail std.sys.IoError { kind: .Invalid, path: cfg_path.clone() }
+    }
+    if parse_file_config_strict(updated) is .Err(_) {
+        fail std.sys.IoError { kind: .Invalid, path: cfg_path.clone() }
+    }
+    let dir = path_parent(real_path) ?? "."
+    let name = path_file_name(real_path) ?? "config.toml"
+    std.sys.Fs.make_dir_all(dir)?
+    write_atomically(dir, name, updated)?
+}

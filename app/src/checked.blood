@@ -1,0 +1,87 @@
+namespace brouyon
+
+/// Idle delay before returning to a blank note, clamped to `[1s, 365d]`.
+@derive(Copy, Eq, Ord, Show)
+pub struct IdleDelay {
+    pub secs: u64
+}
+
+pub const IDLE_MIN_SECS: u64 = 1u64
+pub const IDLE_MAX_SECS: u64 = 365u64 * 24u64 * 60u64 * 60u64
+
+pub fn IdleDelay.from_secs(secs: u64) -> IdleDelay {
+    let clamped = if secs < IDLE_MIN_SECS {
+        IDLE_MIN_SECS
+    } else if secs > IDLE_MAX_SECS {
+        IDLE_MAX_SECS
+    } else {
+        secs
+    }
+    IdleDelay { secs: clamped }
+}
+
+pub fn IdleDelay.from_minutes(minutes: f64) -> Option<IdleDelay> {
+    if !std.f64.is_finite(minutes) || minutes <= 0.0 {
+        return .None
+    }
+    let raw = minutes * 60.0
+    if !std.f64.is_finite(raw) || raw >= IDLE_MAX_SECS.to_f64() {
+        return .Some(IdleDelay { secs: IDLE_MAX_SECS })
+    }
+    if raw <= IDLE_MIN_SECS.to_f64() {
+        return .Some(IdleDelay { secs: IDLE_MIN_SECS })
+    }
+    .Some(IdleDelay { secs: raw.to_u64() })
+}
+
+pub fn IdleDelay.duration(d: IdleDelay) -> std.time.Duration {
+    std.time.Duration { ns: d.secs.to_i64() * 1_000_000_000i64 }
+}
+
+pub fn IdleDelay.ns(d: IdleDelay) -> u64 {
+    d.secs * 1_000_000_000u64
+}
+
+/// An always-absolute notes directory path.
+@derive(Eq, Show)
+pub struct NotesDir {
+    pub path: str
+}
+
+pub fn NotesDir.new(dir: str) -> NotesDir {
+    let clean = bloodarchy.trim_trailing_slashes(dir)
+    if clean.is_empty() {
+        return NotesDir { path: "/" }
+    }
+    if clean.byte(0u64) == '/' {
+        NotesDir { path: clean }
+    } else {
+        NotesDir { path: "/$clean" }
+    }
+}
+
+pub fn NotesDir.join(d: NotesDir, child: str) -> str {
+    bloodarchy.path_join(d.path, child)
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    let clean = bloodarchy.trim_trailing_slashes(p)
+    if clean.is_empty() || clean == "/" {
+        return .None
+    }
+    let idx = clean.rfind("/") catch { NotFound { .. } => return .None }
+    if idx == 0u64 {
+        .Some("/")
+    } else {
+        .Some(clean[0u64..idx].clone())
+    }
+}
+
+pub fn path_file_name(p: str) -> Option<str> {
+    let clean = bloodarchy.trim_trailing_slashes(p)
+    if clean.is_empty() || clean == "/" {
+        return .None
+    }
+    let idx = clean.rfind("/") catch { NotFound { .. } => return .Some(clean) }
+    .Some(clean[idx + 1u64..clean.len()].clone())
+}

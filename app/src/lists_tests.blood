@@ -1,0 +1,75 @@
+namespace brouyon
+
+priv fn sim_enter(spec: str) -> str {
+    let at = spec.find("|") catch { NotFound { .. } => 0u64 }
+    let before = spec[0u64..at].clone()
+    let after_pipe = spec[at + 1u64..spec.len()].clone()
+    let combined = "$before$after_pipe"
+    let nl = before.rfind("\n") catch { NotFound { .. } => std.u64.MAX }
+    let line_start = if nl == std.u64.MAX { 0u64 } else { nl + 1u64 }
+    let cur_line = combined[line_start..at].clone()
+    let indent = indent_of_line(cur_line)
+    let carried = if indent.len() < (at - line_start) { indent.len() } else { at - line_start }
+    let carried_str = cur_line[0u64..carried].clone()
+    let text = "${before}\n${carried_str}${after_pipe}"
+    let cursor = at + 1u64 + carried
+    if list_after_enter(text, cursor) is .Some(edit) {
+        cursor = edit.moved(cursor)
+        text = "${text[0u64..edit.start]}${edit.text}${text[edit.end..text.len()]}"
+    }
+    "${text[0u64..cursor]}|${text[cursor..text.len()]}"
+}
+
+priv fn sim_toggle(spec: str) -> str {
+    let at = spec.find("|") catch { NotFound { .. } => 0u64 }
+    let text = "${spec[0u64..at]}${spec[at + 1u64..spec.len()]}"
+    let .Some(edit) = list_toggle_task(text, at) else {
+        return spec.clone()
+    }
+    let cursor = edit.moved(at)
+    let next = "${text[0u64..edit.start]}${edit.text}${text[edit.end..text.len()]}"
+    "${next[0u64..cursor]}|${next[cursor..next.len()]}"
+}
+
+test "enter continues bullets, numbers, tasks, and nested items" {
+    assert sim_enter("- milk|") == "- milk\n- |"
+    assert sim_enter("* milk|") == "* milk\n* |"
+    assert sim_enter("+ milk|") == "+ milk\n+ |"
+    assert sim_enter("1. first|") == "1. first\n2. |"
+    assert sim_enter("9) ninth|") == "9) ninth\n10) |"
+    assert sim_enter("- [ ] call|") == "- [ ] call\n- [ ] |"
+    assert sim_enter("- [x] done|") == "- [x] done\n- [ ] |"
+    assert sim_enter("3. [X] done|") == "3. [X] done\n4. [ ] |"
+    assert sim_enter("  - nested|") == "  - nested\n  - |"
+    assert sim_enter("- milk |and eggs") == "- milk \n- |and eggs"
+}
+
+test "enter on an empty item outdents or ends the list" {
+    assert sim_enter("- milk\n- |") == "- milk\n|"
+    assert sim_enter("1. first\n2. |") == "1. first\n|"
+    assert sim_enter("- [ ] call\n- [ ] |") == "- [ ] call\n|"
+    assert sim_enter("- a\n  - b\n  - |") == "- a\n  - b\n- |"
+    assert sim_enter("1. a\n   - b\n   - |") == "1. a\n   - b\n2. |"
+    assert sim_enter("- [x] a\n    - b\n    - |") == "- [x] a\n    - b\n- [ ] |"
+}
+
+test "enter inside code blocks or rules is left alone" {
+    assert sim_enter("plain|") == "plain\n|"
+    assert sim_enter("---|") == "---\n|"
+    assert sim_enter("```\n- code|") == "```\n- code\n|"
+    assert sim_enter("```\ncode\n```\n- a|") == "```\ncode\n```\n- a\n- |"
+}
+
+test "toggle task ticks, unticks, converts lines, and skips code blocks" {
+    assert sim_toggle("- [ ] call|") == "- [x] call|"
+    assert sim_toggle("- [x] call|") == "- [ ] call|"
+    assert sim_toggle("- [X] call|") == "- [ ] call|"
+    assert sim_toggle("1. [ ] |first") == "1. [x] |first"
+    assert sim_toggle("- call|") == "- [ ] call|"
+    assert sim_toggle("2. call|") == "2. [ ] call|"
+    assert sim_toggle("call the plumber|") == "- [ ] call the plumber|"
+    assert sim_toggle("  inden|ted") == "  - [ ] inden|ted"
+    assert sim_toggle("|") == "- [ ] |"
+    assert list_toggle_task("```\n- [ ] code\n```", 8u64) is .None
+    assert list_toggle_task("```sh", 2u64) is .None
+}

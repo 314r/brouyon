@@ -1,0 +1,40 @@
+namespace brouyon
+
+/// Brouyon's bundled Light theme (Flexoki Light), paired with Bloodarchy's live
+/// Omarchy theme (`bloodarchy.Theme.system_from_home`) and Tokyo Night Dark default
+/// (`bloodarchy.Theme.omarchy_default`).
+pub fn flexoki_light() -> bloodarchy.Theme {
+    bloodarchy.Theme {
+        name: "Flexoki Light"
+        appearance: .Light
+        background: ui.Color.from_rgb(0xfffcf0u32, 1.0)
+        surface: ui.Color.from_rgb(0xf2f0e5u32, 1.0)
+        inset: ui.Color.from_rgb(0xe6e4d9u32, 1.0)
+        foreground: ui.Color.from_rgb(0x100f0fu32, 1.0)
+        secondary: ui.Color.from_rgb(0x575653u32, 1.0)
+        bright: ui.Color.from_rgb(0x100f0fu32, 1.0)
+        accent: ui.Color.from_rgb(0x205ea6u32, 1.0)
+        on_accent: ui.Color.from_rgb(0xfffcf0u32, 1.0)
+        selection: ui.Color.from_rgb(0xdad8ceu32, 1.0)
+        border: ui.Color.from_rgb(0xb7b5acu32, 1.0)
+        danger: ui.Color.from_rgb(0xaf3029u32, 1.0)
+        warning: ui.Color.from_rgb(0x855b00u32, 1.0)
+        success: ui.Color.from_rgb(0x526600u32, 1.0)
+    }
+}
+
+pub fn theme_for_mode(mode: ThemeMode, home: str) -> bloodarchy.Theme needs { std.sys.Fs } {
+    match mode {
+        .Omarchy => bloodarchy.Theme.system_from_home(home)
+        .Light => flexoki_light()
+        .Dark => bloodarchy.Theme.omarchy_default()
+    }
+}
+
+pub fn theme_for_mode_with(mode: ThemeMode, omarchy_theme: bloodarchy.Theme) -> bloodarchy.Theme {
+    match mode {
+        .Omarchy => omarchy_theme.clone()
+        .Light => flexoki_light()
+        .Dark => bloodarchy.Theme.omarchy_default()
+    }
+}

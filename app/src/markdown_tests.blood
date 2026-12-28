@@ -1,0 +1,62 @@
+namespace brouyon
+
+test "markdown word count matches reader expectations" {
+    assert count_words("") == 0u64
+    assert count_words("  \n\n ") == 0u64
+    assert count_words("one") == 1u64
+    assert count_words("one two\nthree\n\nfour  five") == 5u64
+    assert count_words("l'été à 9 h, c'est-à-dire tôt") == 6u64
+    assert count_words("# Title\n\n## Another one ##\n") == 3u64
+    assert count_words("- one\n- two\n  - three\n\n1. four\n2. five\n") == 5u64
+    assert count_words("- [x] done\n- [ ] to do\n") == 3u64
+    assert count_words("> quoted words\n\n---\n\nafter") == 3u64
+    assert count_words("see [the site](https://omarchy.org/a/b) now") == 4u64
+    assert count_words("```rust\nlet x = 1;\n```\n") == 3u64
+    assert count_words("some `inline code` here") == 4u64
+    assert count_words("un**believ**able *it*self ~~no~~pe") == 3u64
+    assert count_words("AT&amp;T and a\\*b") == 3u64
+}
+
+test "markdown analyzer highlights headings, inline styles, code, quotes, and list markers" {
+    let (p1, _) = analyze_markdown("# Title\n")
+    let segs1 = segments_in_range(p1, 0u64, 7u64)
+    assert segs1.len() == 1u64
+    assert (segs1[0u64].marks & MD_HEADING) != 0u8
+
+    let text = "a **b** *c* `d` ~~e~~ [f](http://g)"
+    let (p2, _) = analyze_markdown(text)
+    let segs2 = segments_in_range(p2, 0u64, text.len())
+    let saw_strong = false
+    let saw_em = false
+    let saw_code = false
+    let saw_strike = false
+    let saw_link = false
+    for seg in segs2 {
+        if (seg.marks & MD_STRONG) != 0u8 { saw_strong = true }
+        if (seg.marks & MD_EMPHASIS) != 0u8 { saw_em = true }
+        if (seg.marks & MD_CODE) != 0u8 { saw_code = true }
+        if (seg.marks & MD_STRIKE) != 0u8 { saw_strike = true }
+        if (seg.marks & MD_LINK) != 0u8 { saw_link = true }
+    }
+    assert saw_strong && saw_em && saw_code && saw_strike && saw_link
+
+    let (p3, _) = analyze_markdown("***both***")
+    let segs3 = segments_in_range(p3, 0u64, 10u64)
+    assert segs3.len() == 1u64
+    assert (segs3[0u64].marks & (MD_STRONG | MD_EMPHASIS)) == (MD_STRONG | MD_EMPHASIS)
+}
+
+test "plain text strips markdown marks and preserves layout, lists, and link URLs" {
+    assert plain_text("# Title\n") == "Title\n"
+    assert plain_text("## Title ##\nmore") == "Title\nmore"
+    assert plain_text("a **b** *c* _d_ __e__ ~~f~~ `g` h") == "a b c d e f g h"
+    assert plain_text("1 * 2 * 3 and snake_case_name") == "1 * 2 * 3 and snake_case_name"
+    assert plain_text("see [the site](https://omarchy.org) now") == "see the site (https://omarchy.org) now"
+    assert plain_text("[**bold** link](http://a \"title\")") == "bold link (http://a)"
+    assert plain_text("[http://a](http://a)") == "http://a"
+    assert plain_text("<http://a> or <me@example.org>") == "http://a or me@example.org"
+    assert plain_text("```\n# not **marks**\n```\n") == "# not **marks**\n"
+    assert plain_text("- **bold** item\n> *quoted*\n") == "- bold item\n> quoted\n"
+    assert plain_text("2 \\* 3 \\# 4") == "2 * 3 # 4"
+    assert plain_text("AT&amp;T &copy; R&D") == "AT&T © R&D"
+}

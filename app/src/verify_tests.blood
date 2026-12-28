@@ -1,0 +1,225 @@
+namespace brouyon
+
+/// Finite-state model check of Brouyon's "Nothing is lost" safety invariant
+/// (mirroring `gpui/verify/NothingLost.tla`) using Blood's `pkg/verify`.
+///
+/// Texts are small tags: 0 = empty, 1 = initial ("A"), 2 = user edit ("B"),
+/// 3 = external edit ("C"), 4 = second external edit ("D").
+@derive(Copy, Eq, Hash, Show)
+priv enum SaveStep {
+    Idle
+    PreChecked { staged: u8 }
+    Swapped { taken: u8 }
+    SwappedBack { leftover: u8 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct NothingLostState {
+    /// Current content of the primary note file on disk (0 = missing).
+    disk_main: u8
+    /// Backup/conflict copy file created if both versions had to be kept (0 = none).
+    disk_extra: u8
+    /// What Brouyon last loaded/saved (`loaded`).
+    loaded: u8
+    /// What is currently in the editor.
+    editor: u8
+    /// SaveState phase: 0 = Kept, 1 = Pending, 2 = Refused.
+    save_phase: u8
+    /// Mid-syscall step inside `Store.save` (allowing external writes between syscalls).
+    step: SaveStep
+    /// External content written by another program that must never be overwritten.
+    external_must_survive: u8
+    /// Whether the user typed an edit in this session.
+    user_edited: bool
+    /// Whether the user has cleanly quit.
+    quit: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum NothingLostAction {
+    UserType
+    StartSave
+    CompleteSwap
+    CompleteSwapBack
+    SaveFails
+    ExternalWrite { text: u8 }
+    AttemptQuit
+}
+
+@derive(Copy)
+priv struct NothingLostModel {
+    /// When `true`, models the broken two-call save bug (pre-check + overwrite
+    /// without atomic exchange) to verify the model checker catches data loss.
+    broken_two_call: bool = false
+}
+
+priv fn holds_text(s: NothingLostState, t: u8) -> bool {
+    if t == 0u8 { return true }
+    if s.disk_main == t || s.disk_extra == t { return true }
+    match s.step {
+        .Swapped { taken } => taken == t
+        .SwappedBack { leftover } => leftover == t
+        _ => false
+    }
+}
+
+impl verify.Model<NothingLostState, NothingLostAction> for NothingLostModel {
+    fn init(_m: Self, mut out: Vec<NothingLostState>) {
+        out.push(NothingLostState {
+            disk_main: 1u8
+            disk_extra: 0u8
+            loaded: 1u8
+            editor: 1u8
+            save_phase: 0u8
+            step: .Idle
+            external_must_survive: 0u8
+            user_edited: false
+            quit: false
+        })
+    }
+
+    fn actions(m: Self, s: NothingLostState, mut out: Vec<NothingLostAction>) {
+        if s.quit { return }
+        if s.step is .Idle {
+            if s.editor == 1u8 {
+                out.push(.UserType)
+            }
+            if s.save_phase != 0u8 {
+                out.push(.StartSave)
+                out.push(.SaveFails)
+            }
+            out.push(.AttemptQuit)
+        } else if s.step is .PreChecked { .. } {
+            out.push(.CompleteSwap)
+        } else if s.step is .Swapped { .. } {
+            out.push(.CompleteSwapBack)
+        }
+        // External program (Dropbox/editor) may write between ANY two syscalls!
+        if s.external_must_survive == 0u8 {
+            out.push(.ExternalWrite { text: 3u8 })
+        } else if s.external_must_survive == 3u8 && !m.broken_two_call && s.step is .Swapped { .. } {
+            out.push(.ExternalWrite { text: 4u8 })
+        }
+    }
+
+    fn step(m: Self, s: NothingLostState, a: NothingLostAction) -> Option<NothingLostState> {
+        match a {
+            .UserType => {
+                .Some(NothingLostState {
+                    editor: 2u8
+                    user_edited: true
+                    save_phase: if s.save_phase == 0u8 { 1u8 } else { s.save_phase }
+                    ..s
+                })
+            }
+            .StartSave => {
+                // Pre-check look: if disk already differs from loaded & editor, return Changed immediately.
+                if s.disk_main != 0u8 && s.disk_main != s.loaded && s.disk_main != s.editor {
+                    // Conflict detected cleanly on first look: save editor as new note (`disk_extra`).
+                    .Some(NothingLostState {
+                        disk_extra: s.editor
+                        loaded: s.editor
+                        save_phase: 0u8
+                        ..s
+                    })
+                } else {
+                    .Some(NothingLostState { step: .PreChecked { staged: s.editor }, ..s })
+                }
+            }
+            .CompleteSwap => {
+                let .PreChecked { staged } = s.step else { return .None }
+                if m.broken_two_call {
+                    // Broken mutant: blind rename overwrites whatever arrived since pre-check!
+                    return .Some(NothingLostState {
+                        disk_main: staged
+                        loaded: staged
+                        save_phase: 0u8
+                        step: .Idle
+                        ..s
+                    })
+                }
+                // Atomic RENAME_EXCHANGE: staged goes to disk_main, old disk_main becomes `taken`.
+                let taken = s.disk_main
+                if taken == 0u8 || taken == s.loaded || taken == staged {
+                    .Some(NothingLostState {
+                        disk_main: staged
+                        loaded: staged
+                        save_phase: 0u8
+                        step: .Idle
+                        ..s
+                    })
+                } else {
+                    .Some(NothingLostState {
+                        disk_main: staged
+                        step: .Swapped { taken }
+                        ..s
+                    })
+                }
+            }
+            .CompleteSwapBack => {
+                let .Swapped { taken } = s.step else { return .None }
+                // Atomic swap back: `taken` returns to disk_main; whatever was at disk_main comes out.
+                // After `Store.save` returns `.Changed`, `app.flush` calls `store.create(&text)`
+                // to save the user's version alongside their file(s).
+                let displaced = s.disk_main
+                let extra = if displaced != s.loaded && displaced != s.editor {
+                    // Another external write arrived during swap-back! Kept as a separate note,
+                    // while the user's edit is also created as a new note.
+                    displaced
+                } else {
+                    s.editor
+                }
+                .Some(NothingLostState {
+                    disk_main: taken
+                    disk_extra: extra
+                    loaded: s.editor
+                    save_phase: 0u8
+                    step: .Idle
+                    ..s
+                })
+            }
+            .SaveFails => {
+                .Some(NothingLostState { save_phase: 2u8, ..s })
+            }
+            .ExternalWrite { text } => {
+                .Some(NothingLostState {
+                    disk_main: text
+                    external_must_survive: text
+                    ..s
+                })
+            }
+            .AttemptQuit => {
+                // `may_leave`: allowed only when Kept (0) or already Warned/Refused (2).
+                if s.save_phase == 0u8 || s.save_phase == 2u8 {
+                    .Some(NothingLostState { quit: true, ..s })
+                } else {
+                    // Pending unsaved edit blocks quit until flushed!
+                    .Some(s)
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: NothingLostState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: No unseen external edit is ever lost.
+        if !holds_text(s, s.external_must_survive) {
+            broken.push(verify.FailureId.invariant("nothing_lost", .Custom("external edit overwritten")))
+        }
+        // Invariant 2: Quitting cleanly (without prior refusal warning) never drops a user's typed edit
+        // unless an external program later replaced it after it was saved.
+        if s.quit && s.save_phase == 0u8 && s.user_edited && s.external_must_survive == 0u8 && !holds_text(s, s.editor) {
+            broken.push(verify.FailureId.invariant("nothing_lost", .Custom("user edit lost on clean quit")))
+        }
+    }
+}
+
+test "verify model check proves NothingLost across all interleaved external writes" {
+    let opts = verify.ExploreOptions { name: "nothing_lost", max_states: .Some(10_000u64) }
+    let _ = verify.spec<NothingLostModel, NothingLostState, NothingLostAction>(NothingLostModel { broken_two_call: false }).explore(opts)
+}
+
+test "verify model check catches broken two-call save mutant" {
+    let opts = verify.ExploreOptions { name: "broken_two_call", max_states: .Some(10_000u64) }
+    let explored = verify.spec<NothingLostModel, NothingLostState, NothingLostAction>(NothingLostModel { broken_two_call: true }).try_explore(opts)
+    explored.verdict.assert_violated()
+}

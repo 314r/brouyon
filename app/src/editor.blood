@@ -1,0 +1,1556 @@
+namespace brouyon
+
+const CARET_WIDTH: f32 = 2.0
+const SCROLLBAR_WIDTH: f32 = 6.0
+const SCROLLBAR_INSET: f32 = 2.0
+const SCROLLBAR_GUTTER: f32 = 10.0
+const SCROLLBAR_MIN_THUMB: f32 = 24.0
+const WHEEL_LINE_PX: f32 = 24.0
+const MAX_UNDO_DEPTH: u64 = 500u64
+
+@derive(Eq, Show)
+pub enum EditGroup {
+    None
+    Insert
+    Delete
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub text: str
+    pub sel_start: u64
+    pub sel_end: u64
+    pub sel_reversed: bool
+}
+
+@derive(Eq, Show)
+pub struct VisualLine {
+    pub logical_start: u64
+    pub logical_end: u64
+    pub start: u64
+    pub end: u64
+    pub y: f32
+    pub height: f32
+    pub is_first_wrap: bool
+}
+
+/// Actions emitted by `EditorState` input handling for `Brouyon` to coordinate
+/// list continuation, clipboard access, save scheduling, and idle activity reset.
+@derive(Eq, Show)
+pub enum EditorAction {
+    None
+    Activity
+    Changed
+    PressEnter { shift: bool }
+    ToggleTask
+    CopyClipboard { text: str }
+    CutClipboard { text: str }
+    RequestPaste
+}
+
+/// Full-featured multiline Markdown note editor built directly on `pkg/ui`'s
+/// `paint_rect` + `paint_text` + `on_input` single-node retained architecture.
+pub struct EditorState {
+    pub text: str = ""
+    pub text_version: u64 = 0u64
+    pub placeholder: str = "Start typing…"
+    pub readonly: bool = false
+    pub sel_start: u64 = 0u64
+    pub sel_end: u64 = 0u64
+    pub sel_reversed: bool = false
+    pub preferred_x: Option<f32> = .None
+    pub undo_stack: Vec<Snapshot> = []
+    pub redo_stack: Vec<Snapshot> = []
+    pub edit_group: EditGroup = .None
+    pub composing: str = ""
+    pub composing_caret: u64 = 0u64
+    pub scroll_y: f32 = 0.0
+    pub viewport_w: f32 = 640.0
+    pub viewport_h: f32 = 480.0
+    pub pad_left: f32 = 24.0
+    pub pad_top: f32 = 20.0
+    pub pad_right: f32 = 24.0
+    pub pad_bottom: f32 = 20.0
+    pub is_selecting: bool = false
+    pub drag_scrollbar: Option<(f32, f32)> = .None
+    pub focused: bool = false
+    pub last_font_size: f32 = 14.0
+    pub last_line_height: f32 = 22.4
+    pub last_char_w: f32 = 8.4
+    pub parsed: ParsedMarkdown = ParsedMarkdown.empty()
+    pub word_count: u64 = 0u64
+    pub layout_version: u64 = 0u64
+    pub layout_wrap_w: f32 = 0.0
+    pub layout_line_h: f32 = 0.0
+    pub layout_char_w: f32 = 0.0
+    pub visual_lines: Vec<VisualLine> = []
+    pub content_height: f32 = 0.0
+}
+
+pub fn EditorState.new(placeholder: str) -> EditorState {
+    let ed = EditorState { placeholder: placeholder.clone() }
+    ed.reparse()
+    ed.relayout()
+    ed
+}
+
+pub fn EditorState.cursor(ed: EditorState) -> u64 {
+    if ed.sel_reversed { ed.sel_start } else { ed.sel_end }
+}
+
+pub fn EditorState.anchor(ed: EditorState) -> u64 {
+    if ed.sel_reversed { ed.sel_end } else { ed.sel_start }
+}
+
+pub fn EditorState.has_selection(ed: EditorState) -> bool {
+    ed.sel_start < ed.sel_end
+}
+
+pub fn EditorState.selected_text(ed: EditorState) -> str {
+    if ed.sel_start < ed.sel_end && ed.sel_end <= ed.text.len() {
+        ed.text[ed.sel_start..ed.sel_end].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn EditorState.set_paddings(mut ed: EditorState, left: f32, top: f32, right: f32, bottom: f32) {
+    let changed = abs_f32(ed.pad_left - left) > 0.1
+        || abs_f32(ed.pad_top - top) > 0.1
+        || abs_f32(ed.pad_right - right) > 0.1
+        || abs_f32(ed.pad_bottom - bottom) > 0.1
+    if !changed { return }
+    ed.pad_left = left
+    ed.pad_top = top
+    ed.pad_right = right
+    ed.pad_bottom = bottom
+    ed.relayout()
+}
+
+pub fn EditorState.sync_metrics(mut ed: EditorState, viewport_w: f32, viewport_h: f32, font_size: f32, line_height: f32, char_w: f32) {
+    let vw = if viewport_w > 40.0 { viewport_w } else { ed.viewport_w }
+    let vh = if viewport_h > 20.0 { viewport_h } else { ed.viewport_h }
+    let fs = if font_size > 4.0 { font_size } else { ed.last_font_size }
+    let lh = if line_height > 4.0 { line_height } else { ed.last_line_height }
+    let cw = if char_w > 1.0 { char_w } else { fs * 0.6 }
+    let changed = abs_f32(vw - ed.viewport_w) > 0.5
+        || abs_f32(vh - ed.viewport_h) > 0.5
+        || abs_f32(lh - ed.last_line_height) > 0.2
+        || abs_f32(cw - ed.last_char_w) > 0.05
+    ed.viewport_w = vw
+    ed.viewport_h = vh
+    ed.last_font_size = fs
+    ed.last_line_height = lh
+    ed.last_char_w = cw
+    if changed {
+        ed.relayout()
+        ed.clamp_scroll()
+    }
+}
+
+pub fn EditorState.set_readonly(mut ed: EditorState, readonly: bool) {
+    ed.readonly = readonly
+}
+
+pub fn EditorState.set_selected_range(mut ed: EditorState, start: u64, end: u64) {
+    let s = clamp_char_boundary(ed.text, start)
+    let e = clamp_char_boundary(ed.text, end)
+    let lo = if s <= e { s } else { e }
+    let hi = if s <= e { e } else { s }
+    ed.sel_start = lo
+    ed.sel_end = hi
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.edit_group = .None
+}
+
+pub fn EditorState.select_all(mut ed: EditorState) {
+    ed.sel_start = 0u64
+    ed.sel_end = ed.text.len()
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.edit_group = .None
+}
+
+/// Replaces the entire buffer (used when opening another note, clearing to Blank, or reloading).
+pub fn EditorState.set_value(mut ed: EditorState, value: str, clear_history: bool) {
+    ed.text = normalize_newlines(value)
+    ed.text_version = ed.text_version.wrapping_add(1u64)
+    let n = ed.text.len()
+    ed.sel_start = 0u64
+    ed.sel_end = 0u64
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.composing = ""
+    ed.composing_caret = 0u64
+    ed.edit_group = .None
+    if clear_history {
+        ed.undo_stack.clear()
+        ed.redo_stack.clear()
+        ed.scroll_y = 0.0
+    } else if ed.sel_end > n {
+        ed.sel_start = n
+        ed.sel_end = n
+    }
+    ed.reparse()
+    ed.relayout()
+    ed.clamp_scroll()
+}
+
+/// Replaces the entire buffer while keeping cursor clamped (for external reload of same note).
+pub fn EditorState.reload_value(mut ed: EditorState, value: str) {
+    let old_cursor = ed.cursor()
+    ed.text = normalize_newlines(value)
+    ed.text_version = ed.text_version.wrapping_add(1u64)
+    let clamped = clamp_char_boundary(ed.text, old_cursor)
+    ed.sel_start = clamped
+    ed.sel_end = clamped
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.composing = ""
+    ed.composing_caret = 0u64
+    ed.edit_group = .None
+    ed.undo_stack.clear()
+    ed.redo_stack.clear()
+    ed.reparse()
+    ed.relayout()
+    ed.clamp_scroll()
+}
+
+/// Applies an explicit programmatic edit (`lists.blood` Enter/Ctrl+Enter, paste, etc.)
+/// recording a distinct undo snapshot.
+pub fn EditorState.apply_replacement(mut ed: EditorState, start: u64, end: u64, replacement: str, new_cursor: u64) -> bool {
+    if ed.readonly { return false }
+    let lo = clamp_char_boundary(ed.text, start)
+    let hi = clamp_char_boundary(ed.text, end)
+    let s = if lo <= hi { lo } else { hi }
+    let e = if lo <= hi { hi } else { lo }
+    let rep = normalize_newlines(replacement)
+    ed.push_undo_snapshot()
+    ed.redo_stack.clear()
+    ed.edit_group = .None
+    ed.text = splice_str(ed.text, s, e, rep)
+    ed.text_version = ed.text_version.wrapping_add(1u64)
+    let c = clamp_char_boundary(ed.text, new_cursor)
+    ed.sel_start = c
+    ed.sel_end = c
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.composing = ""
+    ed.composing_caret = 0u64
+    ed.reparse()
+    ed.relayout()
+    ed.scroll_to_cursor()
+    true
+}
+
+/// Inserts text at the current selection (coalescing sequential typing into one undo step).
+pub fn EditorState.insert_text(mut ed: EditorState, raw: str, coalesce: bool) -> bool {
+    if ed.readonly { return false }
+    let ins = normalize_newlines(raw)
+    if ins.is_empty() && !ed.has_selection() { return false }
+    let group_ok = coalesce && !ed.has_selection() && ed.edit_group == .Insert && !ins.contains("\n")
+    if !group_ok {
+        ed.push_undo_snapshot()
+    }
+    ed.redo_stack.clear()
+    ed.edit_group = if coalesce && !ins.contains("\n") { .Insert } else { .None }
+    let s = ed.sel_start
+    let e = ed.sel_end
+    ed.text = splice_str(ed.text, s, e, ins)
+    ed.text_version = ed.text_version.wrapping_add(1u64)
+    let next = s + ins.len()
+    ed.sel_start = next
+    ed.sel_end = next
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.composing = ""
+    ed.composing_caret = 0u64
+    ed.reparse()
+    ed.relayout()
+    ed.scroll_to_cursor()
+    true
+}
+
+pub fn EditorState.paste_text(mut ed: EditorState, text: str) -> bool {
+    ed.insert_text(text, false)
+}
+
+pub fn EditorState.undo(mut ed: EditorState) -> bool {
+    if ed.readonly || ed.undo_stack.is_empty() { return false }
+    let snap = try {
+        ed.undo_stack.pop()?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    let cur = Snapshot {
+        text: ed.text.clone()
+        sel_start: ed.sel_start
+        sel_end: ed.sel_end
+        sel_reversed: ed.sel_reversed
+    }
+    ed.redo_stack.push(cur)
+    ed.restore_snapshot(move snap)
+    true
+}
+
+pub fn EditorState.redo(mut ed: EditorState) -> bool {
+    if ed.readonly || ed.redo_stack.is_empty() { return false }
+    let snap = try {
+        ed.redo_stack.pop()?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    let cur = Snapshot {
+        text: ed.text.clone()
+        sel_start: ed.sel_start
+        sel_end: ed.sel_end
+        sel_reversed: ed.sel_reversed
+    }
+    ed.undo_stack.push(cur)
+    ed.restore_snapshot(move snap)
+    true
+}
+
+priv fn EditorState.restore_snapshot(mut ed: EditorState, move snap: Snapshot) {
+    ed.text = move snap.text
+    ed.text_version = ed.text_version.wrapping_add(1u64)
+    ed.sel_start = clamp_char_boundary(ed.text, snap.sel_start)
+    ed.sel_end = clamp_char_boundary(ed.text, snap.sel_end)
+    if ed.sel_end < ed.sel_start { ed.sel_end = ed.sel_start }
+    ed.sel_reversed = snap.sel_reversed
+    ed.preferred_x = .None
+    ed.edit_group = .None
+    ed.composing = ""
+    ed.composing_caret = 0u64
+    ed.reparse()
+    ed.relayout()
+    ed.scroll_to_cursor()
+}
+
+priv fn EditorState.push_undo_snapshot(mut ed: EditorState) {
+    let snap = Snapshot {
+        text: ed.text.clone()
+        sel_start: ed.sel_start
+        sel_end: ed.sel_end
+        sel_reversed: ed.sel_reversed
+    }
+    if !ed.undo_stack.is_empty() {
+        let top = ed.undo_stack[ed.undo_stack.len() - 1u64]
+        if top == snap { return }
+    }
+    if ed.undo_stack.len() >= MAX_UNDO_DEPTH {
+        let trimmed: Vec<Snapshot> = []
+        for i in 1u64..ed.undo_stack.len() {
+            trimmed.push(ed.undo_stack[i].clone())
+        }
+        ed.undo_stack = move trimmed
+    }
+    ed.undo_stack.push(snap)
+}
+
+priv fn EditorState.reparse(mut ed: EditorState) {
+    let (parsed, words) = analyze_markdown(ed.text)
+    ed.parsed = move parsed
+    ed.word_count = words
+}
+
+priv fn EditorState.usable_wrap_width(ed: EditorState) -> f32 {
+    max_f32(ed.last_char_w * 4.0, ed.viewport_w - ed.pad_left - ed.pad_right - SCROLLBAR_GUTTER)
+}
+
+priv fn EditorState.relayout(mut ed: EditorState) {
+    let wrap_w = ed.usable_wrap_width()
+    let (lines, h) = compute_visual_lines(ed.text, wrap_w, ed.last_line_height, ed.last_char_w)
+    ed.visual_lines = move lines
+    ed.content_height = h + ed.pad_top + ed.pad_bottom
+    ed.layout_version = ed.text_version
+    ed.layout_wrap_w = wrap_w
+    ed.layout_line_h = ed.last_line_height
+    ed.layout_char_w = ed.last_char_w
+}
+
+priv fn EditorState.max_scroll_y(ed: EditorState) -> f32 {
+    max_f32(0.0, ed.content_height - ed.viewport_h)
+}
+
+priv fn EditorState.clamp_scroll(mut ed: EditorState) {
+    ed.scroll_y = clamp_f32(ed.scroll_y, 0.0, ed.max_scroll_y())
+}
+
+pub fn EditorState.scroll_to_cursor(mut ed: EditorState) {
+    let (_, cy) = visual_pos_for_offset(ed.text, ed.visual_lines, ed.cursor(), ed.last_char_w, ed.last_line_height)
+    let top = ed.pad_top + cy
+    let bottom = top + ed.last_line_height
+    let view_top = ed.scroll_y + ed.pad_top
+    let view_bottom = ed.scroll_y + ed.viewport_h - ed.pad_bottom
+    if top < view_top {
+        ed.scroll_y = max_f32(0.0, top - ed.pad_top)
+    } else if bottom > view_bottom {
+        ed.scroll_y = max_f32(0.0, bottom - (ed.viewport_h - ed.pad_bottom))
+    }
+    ed.clamp_scroll()
+}
+
+// --- Delete helpers ----------------------------------------------------------
+
+priv fn EditorState.delete_range(mut ed: EditorState, start: u64, end: u64, coalesce: bool) -> bool {
+    if ed.readonly { return false }
+    let lo = clamp_char_boundary(ed.text, start)
+    let hi = clamp_char_boundary(ed.text, end)
+    if hi <= lo { return false }
+    let removed = ed.text[lo..hi].clone()
+    let group_ok = coalesce && !ed.has_selection() && ed.edit_group == .Delete && !removed.contains("\n")
+    if !group_ok {
+        ed.push_undo_snapshot()
+    }
+    ed.redo_stack.clear()
+    ed.edit_group = if coalesce && !removed.contains("\n") { .Delete } else { .None }
+    ed.text = splice_str(ed.text, lo, hi, "")
+    ed.text_version = ed.text_version.wrapping_add(1u64)
+    ed.sel_start = lo
+    ed.sel_end = lo
+    ed.sel_reversed = false
+    ed.preferred_x = .None
+    ed.reparse()
+    ed.relayout()
+    ed.scroll_to_cursor()
+    true
+}
+
+pub fn EditorState.backspace(mut ed: EditorState, word: bool) -> bool {
+    if ed.readonly { return false }
+    if ed.has_selection() {
+        return ed.delete_range(ed.sel_start, ed.sel_end, false)
+    }
+    let cur = ed.cursor()
+    if cur == 0u64 { return false }
+    let prev = if word { prev_word_boundary(ed.text, cur) } else { prev_char_boundary(ed.text, cur) }
+    ed.delete_range(prev, cur, !word)
+}
+
+pub fn EditorState.delete_forward(mut ed: EditorState, word: bool) -> bool {
+    if ed.readonly { return false }
+    if ed.has_selection() {
+        return ed.delete_range(ed.sel_start, ed.sel_end, false)
+    }
+    let cur = ed.cursor()
+    if cur >= ed.text.len() { return false }
+    let next = if word { next_word_boundary(ed.text, cur) } else { next_char_boundary(ed.text, cur) }
+    ed.delete_range(cur, next, !word)
+}
+
+// --- Movement & selection ----------------------------------------------------
+
+priv fn EditorState.move_to(mut ed: EditorState, target: u64, extend: bool, keep_x: bool) {
+    let t = clamp_char_boundary(ed.text, target)
+    if extend {
+        let anc = ed.anchor()
+        if t < anc {
+            ed.sel_start = t
+            ed.sel_end = anc
+            ed.sel_reversed = true
+        } else {
+            ed.sel_start = anc
+            ed.sel_end = t
+            ed.sel_reversed = false
+        }
+    } else {
+        ed.sel_start = t
+        ed.sel_end = t
+        ed.sel_reversed = false
+    }
+    if !keep_x {
+        ed.preferred_x = .None
+    }
+    ed.edit_group = .None
+    ed.scroll_to_cursor()
+}
+
+priv fn EditorState.move_horizontal(mut ed: EditorState, forward: bool, word: bool, extend: bool) {
+    if !extend && ed.has_selection() && !word {
+        let dest = if forward { ed.sel_end } else { ed.sel_start }
+        ed.move_to(dest, false, false)
+        return
+    }
+    let cur = ed.cursor()
+    let dest = if forward {
+        if word { next_word_boundary(ed.text, cur) } else { next_char_boundary(ed.text, cur) }
+    } else {
+        if word { prev_word_boundary(ed.text, cur) } else { prev_char_boundary(ed.text, cur) }
+    }
+    ed.move_to(dest, extend, false)
+}
+
+priv fn EditorState.move_vertical(mut ed: EditorState, delta_lines: i64, extend: bool) {
+    if ed.visual_lines.is_empty() { return }
+    let cur = ed.cursor()
+    let cur_idx = visual_line_index_for_offset(ed.visual_lines, cur)
+    let (cur_x, _) = visual_pos_for_offset(ed.text, ed.visual_lines, cur, ed.last_char_w, ed.last_line_height)
+    let want_x = match ed.preferred_x {
+        .Some(px) => px
+        .None => {
+            ed.preferred_x = .Some(cur_x)
+            cur_x
+        }
+    }
+    let target_i64 = cur_idx.to_i64() + delta_lines
+    let max_idx = (ed.visual_lines.len() - 1u64).to_i64()
+    if target_i64 < 0i64 {
+        ed.move_to(0u64, extend, true)
+        return
+    }
+    if target_i64 > max_idx {
+        ed.move_to(ed.text.len(), extend, true)
+        return
+    }
+    let vl = ed.visual_lines[target_i64.to_u64()]
+    let dest = offset_in_visual_line(ed.text, vl, want_x, ed.last_char_w)
+    ed.move_to(dest, extend, true)
+}
+
+priv fn EditorState.move_line_edge(mut ed: EditorState, to_end: bool, extend: bool) {
+    if ed.visual_lines.is_empty() { return }
+    let cur = ed.cursor()
+    let idx = visual_line_index_for_offset(ed.visual_lines, cur)
+    let vl = ed.visual_lines[idx]
+    let dest = if to_end { vl.end } else { vl.start }
+    ed.move_to(dest, extend, false)
+}
+
+// --- Input event handler -----------------------------------------------------
+
+/// Processes one `ui.InputEvent` delivered via `View.on_input` on `"note-editor"`.
+/// Returns `(consumed, action)` so `Brouyon` can react to edits, Enter, Ctrl+Enter, and clipboard.
+pub fn EditorState.handle_input(mut ed: EditorState, move ev: ui.InputEvent) -> (bool, EditorAction) {
+    if ev.rect.w > 40.0 && ev.rect.h > 20.0 {
+        ed.sync_metrics(ev.rect.w, ev.rect.h, ed.last_font_size, ed.last_line_height, ed.last_char_w)
+    }
+    match move ev.kind {
+        .Focus => {
+            ed.focused = true
+            (true, .Activity)
+        }
+        .Blur => {
+            ed.focused = false
+            ed.is_selecting = false
+            ed.drag_scrollbar = .None
+            ed.composing = ""
+            ed.composing_caret = 0u64
+            (true, .None)
+        }
+        .Cancel => {
+            ed.is_selecting = false
+            ed.drag_scrollbar = .None
+            (true, .None)
+        }
+        .Leave => {
+            (false, .None)
+        }
+        .Wheel { dy, .. } => {
+            // `pkg/ui` delivers wheel deltas already scaled to logical points on all platforms
+            // (Wayland applies discrete notch scaling in wayland_linux.c; X11 sends 24 pt).
+            let before = ed.scroll_y
+            ed.scroll_y = ed.scroll_y + dy
+            ed.clamp_scroll()
+            (ed.scroll_y != before || ed.max_scroll_y() > 0.0, .Activity)
+        }
+        .Down { button, clicks } => {
+            if !(button is .Left) { return (false, .None) }
+            ed.focused = true
+            // Check scrollbar hit first.
+            if ed.hit_scrollbar(ev.x, ev.y) {
+                return (true, .Activity)
+            }
+            let off = ed.offset_for_point(ev.x, ev.y)
+            if clicks >= 3u32 {
+                let (ls, le) = logical_line_bounds(ed.text, off)
+                ed.sel_start = ls
+                ed.sel_end = le
+                ed.sel_reversed = false
+                ed.preferred_x = .None
+                ed.is_selecting = false
+                return (true, .Activity)
+            }
+            if clicks == 2u32 {
+                let (ws, we) = word_bounds_at(ed.text, off)
+                ed.sel_start = ws
+                ed.sel_end = we
+                ed.sel_reversed = false
+                ed.preferred_x = .None
+                ed.is_selecting = false
+                return (true, .Activity)
+            }
+            ed.move_to(off, ev.mods.shift, false)
+            ed.is_selecting = true
+            (true, .Activity)
+        }
+        .Move => {
+            if ed.drag_scrollbar is .Some((start_y, start_scroll)) {
+                ed.drag_scrollbar_to(ev.y, start_y, start_scroll)
+                return (true, .Activity)
+            }
+            if ed.is_selecting {
+                let off = ed.offset_for_point(ev.x, ev.y)
+                ed.move_to(off, true, false)
+                return (true, .Activity)
+            }
+            (false, .None)
+        }
+        .Up { button } => {
+            if !(button is .Left) { return (false, .None) }
+            let was = ed.is_selecting || ed.drag_scrollbar is .Some(_)
+            ed.is_selecting = false
+            ed.drag_scrollbar = .None
+            (was, .None)
+        }
+        .Text { text } => {
+            if ed.readonly { return (true, .Activity) }
+            if ed.insert_text(text, true) {
+                (true, .Changed)
+            } else {
+                (true, .Activity)
+            }
+        }
+        .Composing { text, caret } => {
+            if ed.readonly { return (true, .Activity) }
+            ed.composing = text
+            ed.composing_caret = caret
+            (true, .Activity)
+        }
+        .Key { key, .. } => {
+            ed.handle_key(key, ev.mods)
+        }
+        _ => (false, .None)
+    }
+}
+
+/// Returns `true` iff the editor handles `key` + `mods` directly; all other chords
+/// (e.g. `Ctrl+F`, `Ctrl+N`, `Ctrl+,`, `Ctrl+Shift+Backspace`, `Alt+Up/Down`, `Escape`)
+/// return `false` so `v.on_input` yields `.Pass` and global `v.key(...)` shortcuts fire.
+pub fn editor_claims_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if mods.opt || mods.ctrl {
+        return false
+    }
+    let ctrl = mods.cmd
+    let shift = mods.shift
+    match key {
+        .Space => !ctrl
+        .Backspace | .Delete => !(ctrl && shift)
+        .Enter => !ctrl || !shift
+        .Tab => !ctrl && !shift
+        .Left | .Right | .Home | .End => true
+        .Up | .Down | .PageUp | .PageDown => !ctrl
+        .Char { ch } => {
+            if !ctrl { return false }
+            if !shift {
+                ch == 'a' || ch == 'A'
+                    || ch == 'c' || ch == 'C'
+                    || ch == 'x' || ch == 'X'
+                    || ch == 'v' || ch == 'V'
+                    || ch == 'z' || ch == 'Z'
+                    || ch == 'y' || ch == 'Y'
+            } else {
+                ch == 'z' || ch == 'Z'
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods) -> (bool, EditorAction) {
+    let ctrl = mods.cmd
+    let shift = mods.shift
+    let opt = mods.opt
+    let sup = mods.ctrl
+    if opt || sup {
+        return (false, .None)
+    }
+    match key {
+        .Char { ch } => {
+            if !ctrl { return (false, .None) }
+            // Ctrl+A: Select all
+            if ch == 'a' || ch == 'A' {
+                if !shift {
+                    ed.select_all()
+                    return (true, .Activity)
+                }
+            }
+            // Ctrl+C: Copy selection (only when selection exists; otherwise let Ctrl+Shift+C or app handle)
+            if ch == 'c' || ch == 'C' {
+                if !shift {
+                    if ed.has_selection() {
+                        return (true, .CopyClipboard { text: ed.selected_text() })
+                    }
+                    return (true, .Activity)
+                }
+            }
+            // Ctrl+X: Cut selection
+            if ch == 'x' || ch == 'X' {
+                if !shift && !ed.readonly && ed.has_selection() {
+                    let clip = ed.selected_text()
+                    let _ = ed.delete_range(ed.sel_start, ed.sel_end, false)
+                    return (true, .CutClipboard { text: clip })
+                }
+                if !shift { return (true, .Activity) }
+            }
+            // Ctrl+V: Paste
+            if ch == 'v' || ch == 'V' {
+                if !shift && !ed.readonly {
+                    return (true, .RequestPaste)
+                }
+                if !shift { return (true, .Activity) }
+            }
+            // Ctrl+Z / Ctrl+Shift+Z: Undo / Redo
+            if ch == 'z' || ch == 'Z' {
+                if shift {
+                    if ed.redo() { return (true, .Changed) }
+                    return (true, .Activity)
+                }
+                if ed.undo() { return (true, .Changed) }
+                return (true, .Activity)
+            }
+            // Ctrl+Y: Redo
+            if ch == 'y' || ch == 'Y' {
+                if !shift {
+                    if ed.redo() { return (true, .Changed) }
+                    return (true, .Activity)
+                }
+            }
+            (false, .None)
+        }
+        .Space => {
+            if ctrl { return (false, .None) }
+            if ed.insert_text(" ", true) { (true, .Changed) } else { (true, .Activity) }
+        }
+        .Backspace => {
+            if ctrl && shift { return (false, .None) }
+            if ed.backspace(ctrl) { (true, .Changed) } else { (true, .Activity) }
+        }
+        .Delete => {
+            if ctrl && shift { return (false, .None) }
+            if ed.delete_forward(ctrl) { (true, .Changed) } else { (true, .Activity) }
+        }
+        .Enter => {
+            if ctrl && !shift {
+                return (true, .ToggleTask)
+            }
+            if !ctrl {
+                return (true, .PressEnter { shift })
+            }
+            (false, .None)
+        }
+        .Tab => {
+            if ctrl || shift { return (false, .None) }
+            if ed.insert_text("\t", false) { (true, .Changed) } else { (true, .Activity) }
+        }
+        .Left => {
+            ed.move_horizontal(false, ctrl, shift)
+            (true, .Activity)
+        }
+        .Right => {
+            ed.move_horizontal(true, ctrl, shift)
+            (true, .Activity)
+        }
+        .Up => {
+            if ctrl { return (false, .None) }
+            ed.move_vertical(-1i64, shift)
+            (true, .Activity)
+        }
+        .Down => {
+            if ctrl { return (false, .None) }
+            ed.move_vertical(1i64, shift)
+            (true, .Activity)
+        }
+        .Home => {
+            if ctrl {
+                ed.move_to(0u64, shift, false)
+            } else {
+                ed.move_line_edge(false, shift)
+            }
+            (true, .Activity)
+        }
+        .End => {
+            if ctrl {
+                ed.move_to(ed.text.len(), shift, false)
+            } else {
+                ed.move_line_edge(true, shift)
+            }
+            (true, .Activity)
+        }
+        .PageUp => {
+            if ctrl { return (false, .None) }
+            let rows = max_i64(1i64, floor_u64((ed.viewport_h - ed.pad_top - ed.pad_bottom) / ed.last_line_height).to_i64())
+            ed.move_vertical(-rows, shift)
+            (true, .Activity)
+        }
+        .PageDown => {
+            if ctrl { return (false, .None) }
+            let rows = max_i64(1i64, floor_u64((ed.viewport_h - ed.pad_top - ed.pad_bottom) / ed.last_line_height).to_i64())
+            ed.move_vertical(rows, shift)
+            (true, .Activity)
+        }
+        _ => (false, .None)
+    }
+}
+
+// --- Scrollbar hit testing & dragging ----------------------------------------
+
+priv fn scrollbar_thumb_geom(viewport_w: f32, viewport_h: f32, content_h: f32, scroll_y: f32) -> Option<(f32, f32, f32, f32)> {
+    let max_y = content_h - viewport_h
+    if max_y <= 0.5 || viewport_h <= 20.0 { return .None }
+    let thumb_h = clamp_f32(viewport_h * (viewport_h / content_h), SCROLLBAR_MIN_THUMB, viewport_h)
+    let travel = max_f32(1.0, viewport_h - thumb_h)
+    let ratio = clamp_f32(scroll_y / max_y, 0.0, 1.0)
+    let thumb_y = travel * ratio
+    let track_x = viewport_w - SCROLLBAR_GUTTER
+    .Some((track_x, thumb_y, thumb_h, travel))
+}
+
+priv fn EditorState.hit_scrollbar(mut ed: EditorState, x: f32, y: f32) -> bool {
+    let .Some((track_x, thumb_y, thumb_h, travel)) = scrollbar_thumb_geom(ed.viewport_w, ed.viewport_h, ed.content_height, ed.scroll_y) else {
+        return false
+    }
+    if x < track_x { return false }
+    let max_y = ed.max_scroll_y()
+    if y >= thumb_y && y <= thumb_y + thumb_h {
+        ed.drag_scrollbar = .Some((y, ed.scroll_y))
+    } else {
+        let target_top = clamp_f32(y - thumb_h * 0.5, 0.0, travel)
+        ed.scroll_y = clamp_f32(max_y * (target_top / travel), 0.0, max_y)
+        ed.drag_scrollbar = .Some((y, ed.scroll_y))
+    }
+    true
+}
+
+priv fn EditorState.drag_scrollbar_to(mut ed: EditorState, y: f32, start_y: f32, start_scroll: f32) {
+    let .Some((_, _, _, travel)) = scrollbar_thumb_geom(ed.viewport_w, ed.viewport_h, ed.content_height, ed.scroll_y) else {
+        return
+    }
+    let max_y = ed.max_scroll_y()
+    ed.scroll_y = clamp_f32(start_scroll + max_y * ((y - start_y) / travel), 0.0, max_y)
+}
+
+priv fn EditorState.offset_for_point(ed: EditorState, x: f32, y: f32) -> u64 {
+    if ed.visual_lines.is_empty() { return 0u64 }
+    let doc_y = y + ed.scroll_y - ed.pad_top
+    let doc_x = x - ed.pad_left
+    if doc_y < 0.0 {
+        return offset_in_visual_line(ed.text, ed.visual_lines[0u64], doc_x, ed.last_char_w)
+    }
+    let idx = first_visible_line_index(ed.visual_lines, doc_y)
+    let clamped = if idx >= ed.visual_lines.len() { ed.visual_lines.len() - 1u64 } else { idx }
+    offset_in_visual_line(ed.text, ed.visual_lines[clamped], doc_x, ed.last_char_w)
+}
+
+priv fn first_visible_line_index(lines: Vec<VisualLine>, min_bottom_y: f32) -> u64 {
+    let lo = 0u64
+    let hi = lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let vl = lines[mid]
+        if vl.y + vl.height <= min_bottom_y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// --- Drawing (`pkg/ui` single-node retained paint_rect + paint_text) ---------
+
+/// Draws the multiline Markdown editor as a single `v.stack("note-editor", ...)` node
+/// with `paint_rect` + `paint_text` marks. Callers immediately attach `v.on_input` after it.
+pub fn draw_editor<Msg>(
+    mut v: ui.View<Msg>,
+    ed: EditorState,
+    t: bloodarchy.Theme,
+    corners: bloodarchy.Corners,
+    rem: f32,
+    has_mono_faces: bool,
+    est_w: f32,
+    est_h: f32,
+) {
+    let font_size = rem * 0.875
+    let line_height = rem * 1.4
+    let reg_face = if has_mono_faces { bloodarchy.FACE_MONO_REGULAR } else { ui.FACE_MONO }
+    let bold_face = if has_mono_faces { bloodarchy.FACE_MONO_BOLD } else { ui.FACE_MONO }
+    let italic_face = if has_mono_faces { bloodarchy.FACE_MONO_ITALIC } else { ui.FACE_MONO }
+    let bold_italic_face = if has_mono_faces { bloodarchy.FACE_MONO_BOLD_ITALIC } else { ui.FACE_MONO }
+
+    let sample_font = ui.Font { size_pt: font_size, face: reg_face, explicit_face: true, align: .Left }
+    let measured_10 = v.measure_text("MMMMMMMMMM", sample_font)
+    let char_w = if measured_10 > 10.0 { measured_10 / 10.0 } else { font_size * 0.6 }
+
+    let vw = if est_w > 40.0 { est_w } else { ed.viewport_w }
+    let vh = if est_h > 20.0 { est_h } else { ed.viewport_h }
+    let pad_x = rem * 1.5
+    let pad_y = rem * 1.25
+    let wrap_w = max_f32(char_w * 4.0, vw - pad_x * 2.0 - SCROLLBAR_GUTTER)
+
+    // Reuse cached layout without cloning `ed.visual_lines` when geometry matches.
+    let need_recompute = ed.layout_version != ed.text_version
+        || abs_f32(ed.layout_wrap_w - wrap_w) > 1.0
+        || abs_f32(ed.layout_line_h - line_height) > 0.2
+        || abs_f32(ed.layout_char_w - char_w) > 0.05
+    if need_recompute {
+        let (ls, h) = compute_visual_lines(ed.text, wrap_w, line_height, char_w)
+        draw_editor_with_lines(
+            mut v, ed, ls, h + pad_y * 2.0, t, corners,
+            font_size, line_height, char_w, vw, vh, pad_x, pad_y, wrap_w,
+            reg_face, bold_face, italic_face, bold_italic_face, sample_font,
+        )
+    } else {
+        draw_editor_with_lines(
+            mut v, ed, ed.visual_lines, ed.content_height, t, corners,
+            font_size, line_height, char_w, vw, vh, pad_x, pad_y, wrap_w,
+            reg_face, bold_face, italic_face, bold_italic_face, sample_font,
+        )
+    }
+}
+
+priv fn draw_editor_with_lines<Msg>(
+    mut v: ui.View<Msg>,
+    ed: EditorState,
+    lines: Vec<VisualLine>,
+    content_h: f32,
+    t: bloodarchy.Theme,
+    corners: bloodarchy.Corners,
+    font_size: f32,
+    line_height: f32,
+    char_w: f32,
+    vw: f32,
+    vh: f32,
+    pad_x: f32,
+    pad_y: f32,
+    wrap_w: f32,
+    reg_face: u8,
+    bold_face: u8,
+    italic_face: u8,
+    bold_italic_face: u8,
+    sample_font: ui.Font,
+) {
+    let scroll_y = clamp_f32(ed.scroll_y, 0.0, max_f32(0.0, content_h - vh))
+    let first_vis = first_visible_line_index(lines, scroll_y - pad_y - line_height)
+    let line_count = lines.len()
+
+    let editor_style = v.style(ui.Style {
+        clip_children: true
+        ..ui.Style.plain()
+    })
+    let editor_box = ui.Box {
+        style: editor_style
+        w: .Fill
+        h: .Fill
+        ..ui.Box.fill()
+    }
+
+    v.stack("note-editor", editor_box) { mut v =>
+        // 1. Paint selection highlights (behind text) for visible rows only.
+        if ed.has_selection() {
+            let sel_color = t.editor_selection()
+            let i = first_vis
+            while i < line_count {
+                let vl = lines[i]
+                let row_y = pad_y + vl.y - scroll_y
+                if row_y > vh + line_height {
+                    break
+                }
+                if row_y + vl.height >= -line_height {
+                    let overlap_s = max_u64(ed.sel_start, vl.start)
+                    let overlap_e = min_u64(ed.sel_end, vl.end)
+                    let includes_nl = vl.end == vl.logical_end && ed.sel_end > vl.logical_end && ed.sel_start <= vl.logical_end
+                    if overlap_s < overlap_e || includes_nl {
+                        let x1 = pad_x + x_in_visual_line(ed.text, vl, overlap_s, char_w)
+                        let x2 = pad_x + x_in_visual_line(ed.text, vl, overlap_e, char_w)
+                            + (if includes_nl { 6.0 } else { 0.0 })
+                        if x2 > x1 {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect { x: x1, y: row_y, w: x2 - x1, h: line_height }
+                                fill: sel_color
+                            })
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+
+        // 2. Paint caret when focused & editable & collapsed selection.
+        if ed.focused && !ed.readonly && !ed.has_selection() {
+            let (cx, cy) = visual_pos_for_offset(ed.text, lines, ed.cursor(), char_w, line_height)
+            let draw_x = pad_x + cx
+            let draw_y = pad_y + cy - scroll_y
+            if draw_y + line_height >= 0.0 && draw_y <= vh {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: draw_x, y: draw_y + 1.0, w: CARET_WIDTH, h: max_f32(4.0, line_height - 2.0) }
+                    fill: t.foreground
+                })
+            }
+        }
+
+        // 3. Paint placeholder OR visible Markdown-styled runs + decorations.
+        if ed.text.is_empty() && ed.composing.is_empty() {
+            if !ed.placeholder.is_empty() {
+                let _ = v.paint_text(ed.placeholder, ui.PaintText {
+                    at: ui.Rect { x: pad_x, y: pad_y, w: wrap_w, h: line_height }
+                    color: t.placeholder()
+                    font: sample_font
+                })
+            }
+        } else {
+            let i = first_vis
+            while i < line_count {
+                let vl = lines[i]
+                let row_y = pad_y + vl.y - scroll_y
+                if row_y > vh + line_height {
+                    break
+                }
+                if row_y + vl.height >= -line_height && vl.start < vl.end {
+                    let segs = segments_in_range(ed.parsed, vl.start, vl.end)
+                    let col_acc = 0u64
+                    for seg in segs {
+                        let (fg, face, underline, strike) = resolve_markdown_style(seg.marks, t, reg_face, bold_face, italic_face, bold_italic_face)
+                        let seg_font = ui.Font { size_pt: font_size, face, explicit_face: true, align: .Left }
+                        col_acc = paint_segment_expanding_tabs(
+                            mut v,
+                            ed.text,
+                            seg.start,
+                            seg.end,
+                            pad_x,
+                            row_y,
+                            line_height,
+                            char_w,
+                            col_acc,
+                            fg,
+                            seg_font,
+                            underline,
+                            strike,
+                            t,
+                        )
+                    }
+                }
+                i += 1u64
+            }
+        }
+
+        // 4. Paint IME composing preedit overlay at cursor if active.
+        if !ed.composing.is_empty() && ed.focused && !ed.readonly {
+            let (cx, cy) = visual_pos_for_offset(ed.text, lines, ed.cursor(), char_w, line_height)
+            let draw_x = pad_x + cx
+            let draw_y = pad_y + cy - scroll_y
+            let comp_w = max_f32(char_w, cols_of_slice(ed.composing, 0u64, ed.composing.len()).to_f32() * char_w)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: draw_x, y: draw_y, w: comp_w, h: line_height }
+                fill: t.background
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: draw_x, y: draw_y + line_height - 2.0, w: comp_w, h: 1.5 }
+                fill: t.accent
+            })
+            let _ = v.paint_text(ed.composing, ui.PaintText {
+                at: ui.Rect { x: draw_x, y: draw_y, w: comp_w + char_w, h: line_height }
+                color: t.foreground
+                font: sample_font
+            })
+        }
+
+        // 5. Paint vertical scrollbar in right gutter when document overflows viewport.
+        if scrollbar_thumb_geom(vw, vh, content_h, scroll_y) is .Some((track_x, thumb_y, thumb_h, _)) {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: track_x, y: 0.0, w: SCROLLBAR_GUTTER, h: vh }
+                fill: t.normal_fill()
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: track_x + SCROLLBAR_INSET, y: thumb_y, w: SCROLLBAR_WIDTH, h: thumb_h }
+                fill: t.foreground.with_alpha(0.35)
+                radius: min_f32(corners.full, SCROLLBAR_WIDTH * 0.5)
+            })
+        }
+    }
+}
+
+priv fn paint_segment_expanding_tabs<Msg>(
+    mut v: ui.View<Msg>,
+    text: str,
+    start: u64,
+    end: u64,
+    pad_x: f32,
+    row_y: f32,
+    line_height: f32,
+    char_w: f32,
+    start_col: u64,
+    fg: ui.Color,
+    font: ui.Font,
+    underline: bool,
+    strike: bool,
+    t: bloodarchy.Theme,
+) -> u64 {
+    let col = start_col
+    let seg_start_x = pad_x + col.to_f32() * char_w
+    let run_start = start
+    let run_col = col
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b == '\t' {
+            if i > run_start {
+                let chunk = text[run_start..i].clone()
+                let x = pad_x + run_col.to_f32() * char_w
+                let w = max_f32(char_w, (col - run_col).to_f32() * char_w + char_w)
+                let _ = v.paint_text(chunk, ui.PaintText {
+                    at: ui.Rect { x, y: row_y, w, h: line_height }
+                    color: fg
+                    font
+                })
+            }
+            col += 4u64
+            i += 1u64
+            run_start = i
+            run_col = col
+        } else {
+            let d = std.text.decode_char(text, i)
+            col += char_cols(d.c)
+            i += d.len
+        }
+    }
+    if end > run_start {
+        let chunk = text[run_start..end].clone()
+        let x = pad_x + run_col.to_f32() * char_w
+        let w = max_f32(char_w, (col - run_col).to_f32() * char_w + char_w)
+        let _ = v.paint_text(chunk, ui.PaintText {
+            at: ui.Rect { x, y: row_y, w, h: line_height }
+            color: fg
+            font
+        })
+    }
+    let seg_end_x = pad_x + col.to_f32() * char_w
+    let seg_w = seg_end_x - seg_start_x
+    if seg_w > 0.0 {
+        if underline {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: seg_start_x, y: row_y + line_height - 3.0, w: seg_w, h: 1.0 }
+                fill: t.accent
+            })
+        }
+        if strike {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: seg_start_x, y: row_y + line_height * 0.5, w: seg_w, h: 1.0 }
+                fill: t.secondary
+            })
+        }
+    }
+    col
+}
+
+/// Resolves Markdown highlight bitmask to `(color, face, underline, strikethrough)`
+/// matching `gpui/src/markdown.rs::style_for_bit`.
+pub fn resolve_markdown_style(
+    marks: u8,
+    t: bloodarchy.Theme,
+    reg_face: u8,
+    bold_face: u8,
+    italic_face: u8,
+    bold_italic_face: u8,
+) -> (ui.Color, u8, bool, bool) {
+    let fg = t.foreground
+    let bold = false
+    let italic = false
+    let underline = false
+    let strike = false
+    if (marks & MD_HEADING) != 0u8 {
+        bold = true
+        fg = t.accent
+    }
+    if (marks & MD_STRONG) != 0u8 {
+        bold = true
+    }
+    if (marks & MD_EMPHASIS) != 0u8 {
+        italic = true
+    }
+    if (marks & MD_CODE) != 0u8 {
+        fg = t.success
+    }
+    if (marks & MD_LINK) != 0u8 {
+        fg = t.accent
+        underline = true
+    }
+    if (marks & MD_QUOTE) != 0u8 || (marks & MD_MARKER) != 0u8 {
+        fg = t.secondary
+    }
+    if (marks & MD_STRIKE) != 0u8 {
+        fg = t.secondary
+        strike = true
+    }
+    let face = if bold && italic {
+        bold_italic_face
+    } else if bold {
+        bold_face
+    } else if italic {
+        italic_face
+    } else {
+        reg_face
+    }
+    (fg, face, underline, strike)
+}
+
+// --- Pure wrapping, column geometry, and UTF-8 / word boundary helpers -------
+
+pub fn compute_visual_lines(text: str, wrap_w: f32, line_h: f32, char_w: f32) -> (Vec<VisualLine>, f32) {
+    let max_cols = max_u64(4u64, floor_u64(wrap_w / max_f32(1.0, char_w)))
+    let lines: Vec<VisualLine> = []
+    let y = 0.0
+    let n = text.len()
+    let ls = 0u64
+    loop {
+        let le = ls
+        while le < n && text.byte(le) != '\n' {
+            le += 1u64
+        }
+        if ls == le {
+            lines.push(VisualLine {
+                logical_start: ls
+                logical_end: le
+                start: ls
+                end: le
+                y
+                height: line_h
+                is_first_wrap: true
+            })
+            y += line_h
+        } else {
+            let pos = ls
+            let first = true
+            while pos < le {
+                let cols = 0u64
+                let i = pos
+                let last_break: Option<u64> = .None
+                while i < le {
+                    let b = text.byte(i)
+                    let cw = 1u64
+                    let step = 1u64
+                    if b < 128u8 {
+                        if b == '\t' {
+                            cw = 4u64
+                        } else if b < 32u8 {
+                            cw = 0u64
+                        }
+                    } else {
+                        let d = std.text.decode_char(text, i)
+                        cw = char_cols(d.c)
+                        step = d.len
+                    }
+                    if cols > 0u64 && cols + cw > max_cols {
+                        break
+                    }
+                    cols += cw
+                    i += step
+                    if b == ' ' || b == '\t' {
+                        last_break = .Some(i)
+                    }
+                }
+                let cut = if i < le {
+                    match last_break {
+                        .Some(bp) => if bp > pos { bp } else { i }
+                        .None => if i > pos { i } else { next_char_boundary(text, pos) }
+                    }
+                } else {
+                    le
+                }
+                lines.push(VisualLine {
+                    logical_start: ls
+                    logical_end: le
+                    start: pos
+                    end: cut
+                    y
+                    height: line_h
+                    is_first_wrap: first
+                })
+                y += line_h
+                first = false
+                pos = cut
+            }
+        }
+        if le >= n {
+            break
+        }
+        ls = le + 1u64
+    }
+    (move lines, y)
+}
+
+priv fn visual_line_index_for_offset(lines: Vec<VisualLine>, off: u64) -> u64 {
+    let n = lines.len()
+    if n == 0u64 { return 0u64 }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let vl = lines[mid]
+        if off < vl.start {
+            hi = mid
+        } else if off < vl.end {
+            return mid
+        } else if off == vl.end && (vl.end == vl.logical_end || mid + 1u64 == n) {
+            return mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    if lo < n {
+        if off < lines[lo].start && lo > 0u64 { lo - 1u64 } else { lo }
+    } else {
+        n - 1u64
+    }
+}
+
+priv fn visual_pos_for_offset(text: str, lines: Vec<VisualLine>, off: u64, char_w: f32, line_h: f32) -> (f32, f32) {
+    if lines.is_empty() { return (0.0, 0.0) }
+    let idx = visual_line_index_for_offset(lines, off)
+    let vl = lines[idx]
+    let x = x_in_visual_line(text, vl, off, char_w)
+    (x, vl.y)
+}
+
+priv fn x_in_visual_line(text: str, vl: VisualLine, off: u64, char_w: f32) -> f32 {
+    let clamped = if off < vl.start { vl.start } else if off > vl.end { vl.end } else { off }
+    cols_of_slice(text, vl.start, clamped).to_f32() * char_w
+}
+
+priv fn offset_in_visual_line(text: str, vl: VisualLine, target_x: f32, char_w: f32) -> u64 {
+    if target_x <= 0.0 { return vl.start }
+    let col = 0u64
+    let i = vl.start
+    while i < vl.end {
+        let d = std.text.decode_char(text, i)
+        let cw = char_cols(d.c)
+        let mid_x = (col.to_f32() + cw.to_f32() * 0.5) * char_w
+        if target_x < mid_x {
+            return i
+        }
+        col += cw
+        i += d.len
+    }
+    vl.end
+}
+
+priv fn cols_of_slice(text: str, start: u64, end: u64) -> u64 {
+    let col = 0u64
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b < 128u8 {
+            if b == '\t' {
+                col += 4u64
+            } else if b >= 32u8 {
+                col += 1u64
+            }
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(text, i)
+            col += char_cols(d.c)
+            i += d.len
+        }
+    }
+    col
+}
+
+priv fn char_cols(cp: u32) -> u64 {
+    if cp == '\t' { return 4u64 }
+    if cp < 32u32 { return 0u64 }
+    // Wide East Asian / emoji codepoint ranges.
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2FFFDu32) {
+        return 2u64
+    }
+    1u64
+}
+
+pub fn normalize_newlines(s: str) -> str {
+    if !s.contains("\r") { return s.clone() }
+    let out = ""
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push("\n")
+            if i + 1u64 < n && s.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+    out
+}
+
+pub fn splice_str(s: str, lo: u64, hi: u64, replacement: str) -> str {
+    let out = ""
+    if lo > 0u64 {
+        out.push(s[0u64..lo])
+    }
+    out.push(replacement)
+    if hi < s.len() {
+        out.push(s[hi..s.len()])
+    }
+    out
+}
+
+pub fn clamp_char_boundary(s: str, offset: u64) -> u64 {
+    let n = s.len()
+    if offset >= n { return n }
+    let i = offset
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+pub fn prev_char_boundary(s: str, offset: u64) -> u64 {
+    let o = clamp_char_boundary(s, offset)
+    if o == 0u64 { return 0u64 }
+    let i = o - 1u64
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+pub fn next_char_boundary(s: str, offset: u64) -> u64 {
+    let o = clamp_char_boundary(s, offset)
+    if o >= s.len() { return s.len() }
+    let d = std.text.decode_char(s, o)
+    o + d.len
+}
+
+priv fn char_class(cp: u32) -> u8 {
+    if cp == '\n' { return 0u8 }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_whitespace(ch) { return 1u8 }
+        if std.text.is_alphanumeric(ch) || cp == '_' { return 2u8 }
+    }
+    3u8
+}
+
+pub fn prev_word_boundary(s: str, offset: u64) -> u64 {
+    let i = clamp_char_boundary(s, offset)
+    if i == 0u64 { return 0u64 }
+    // Skip whitespace backwards.
+    while i > 0u64 {
+        let p = prev_char_boundary(s, i)
+        let cls = char_class(std.text.decode_char(s, p).c)
+        if cls != 1u8 { break }
+        i = p
+    }
+    if i == 0u64 { return 0u64 }
+    let p0 = prev_char_boundary(s, i)
+    let first_cls = char_class(std.text.decode_char(s, p0).c)
+    if first_cls == 0u8 { return p0 }
+    i = p0
+    while i > 0u64 {
+        let p = prev_char_boundary(s, i)
+        if char_class(std.text.decode_char(s, p).c) != first_cls { break }
+        i = p
+    }
+    i
+}
+
+pub fn next_word_boundary(s: str, offset: u64) -> u64 {
+    let n = s.len()
+    let i = clamp_char_boundary(s, offset)
+    if i >= n { return n }
+    let first_cls = char_class(std.text.decode_char(s, i).c)
+    if first_cls == 0u8 { return next_char_boundary(s, i) }
+    if first_cls != 1u8 {
+        while i < n {
+            let d = std.text.decode_char(s, i)
+            if char_class(d.c) != first_cls { break }
+            i += d.len
+        }
+    }
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if char_class(d.c) != 1u8 { break }
+        i += d.len
+    }
+    i
+}
+
+priv fn word_bounds_at(s: str, offset: u64) -> (u64, u64) {
+    let n = s.len()
+    if n == 0u64 { return (0u64, 0u64) }
+    let i = clamp_char_boundary(s, offset)
+    if i >= n { i = prev_char_boundary(s, n) }
+    let cls = char_class(std.text.decode_char(s, i).c)
+    let start = i
+    while start > 0u64 {
+        let p = prev_char_boundary(s, start)
+        if char_class(std.text.decode_char(s, p).c) != cls { break }
+        start = p
+    }
+    let end = i
+    while end < n {
+        let d = std.text.decode_char(s, end)
+        if char_class(d.c) != cls { break }
+        end += d.len
+    }
+    (start, end)
+}
+
+priv fn logical_line_bounds(s: str, offset: u64) -> (u64, u64) {
+    let n = s.len()
+    let i = clamp_char_boundary(s, offset)
+    let start = i
+    while start > 0u64 && s.byte(start - 1u64) != '\n' {
+        start -= 1u64
+    }
+    let end = i
+    while end < n && s.byte(end) != '\n' {
+        end += 1u64
+    }
+    (start, end)
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn floor_u64(x: f32) -> u64 {
+    if x <= 0.0 { 0u64 } else { x.to_u64() }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}

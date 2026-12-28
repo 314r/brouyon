@@ -1,6 +1,14 @@
 #!/bin/sh
-# Builds the release binary, target/release/brouyon. Rust comes from mise.toml.
+# Builds the release binary, target/brouyon.
 set -eu
 
 cd "$(dirname "$0")/.."
-cargo build --release --locked
+if [ ! -d pkg/ui ]; then
+    echo "error: pkg/ui is missing; run ./bin/setup first" >&2
+    exit 1
+fi
+./bin/sync-bloodarchy
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$PWD/bin/wgpu-cc"
+mkdir -p target
+blood build --release brouyon.main -o target/brouyon

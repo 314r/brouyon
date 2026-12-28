@@ -1,0 +1,88 @@
+namespace brouyon
+
+@derive(Copy, Eq, Show)
+priv enum SavePhase {
+    Kept
+    Pending
+    Refused
+}
+
+/// Tracks whether the open note's text has been safely saved to disk.
+@derive(Copy, Eq, Show)
+pub struct SaveState {
+    priv phase: SavePhase = .Kept
+}
+
+/// Linear proof that the text is safely in its file, or there is none to keep.
+/// Because it is `linear`, callers must pass it to a consuming transition (`open`,
+/// `show_in_place`, `may_leave`, or `discard_kept`).
+pub linear struct Kept {
+    priv tag: u8 = 0u8
+}
+
+/// Linear proof that a save failed and the window already showed the warning.
+pub linear struct Warned {
+    priv tag: u8 = 0u8
+}
+
+/// Linear proof authorizing closing the main window or quitting the app.
+pub linear struct MayLeave {
+    priv tag: u8 = 0u8
+}
+
+pub fn SaveState.new() -> SaveState {
+    SaveState { phase: .Kept }
+}
+
+pub fn SaveState.changed(mut s: SaveState) {
+    if s.phase is .Kept {
+        s.phase = .Pending
+    }
+}
+
+pub fn SaveState.saved(mut s: SaveState) -> Kept {
+    s.phase = .Kept
+    Kept {}
+}
+
+pub fn SaveState.refused(mut s: SaveState) {
+    s.phase = .Refused
+}
+
+pub fn SaveState.kept(s: SaveState) -> Option<Kept> {
+    if s.phase is .Kept { .Some(Kept {}) } else { .None }
+}
+
+pub fn SaveState.warned(s: SaveState) -> Option<Warned> {
+    if s.phase is .Refused { .Some(Warned {}) } else { .None }
+}
+
+pub fn SaveState.is_kept(s: SaveState) -> bool {
+    s.phase is .Kept
+}
+
+pub fn SaveState.is_refused(s: SaveState) -> bool {
+    s.phase is .Refused
+}
+
+pub fn Kept.may_leave(move k: Kept) -> MayLeave {
+    let Kept { tag: _ } = move k
+    MayLeave {}
+}
+
+pub fn Kept.consume(move k: Kept) {
+    let Kept { tag: _ } = move k
+}
+
+pub fn Warned.may_leave_anyway(move w: Warned) -> MayLeave {
+    let Warned { tag: _ } = move w
+    MayLeave {}
+}
+
+pub fn Warned.consume(move w: Warned) {
+    let Warned { tag: _ } = move w
+}
+
+pub fn MayLeave.consume(move m: MayLeave) {
+    let MayLeave { tag: _ } = move m
+}

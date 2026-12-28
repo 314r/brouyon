@@ -1,0 +1,815 @@
+namespace brouyon
+
+pub const MD_HEADING: u8 = 1u8
+pub const MD_STRONG: u8 = 2u8
+pub const MD_EMPHASIS: u8 = 4u8
+pub const MD_CODE: u8 = 8u8
+pub const MD_LINK: u8 = 16u8
+pub const MD_QUOTE: u8 = 32u8
+pub const MD_MARKER: u8 = 64u8
+pub const MD_STRIKE: u8 = 128u8
+
+@derive(Copy, Eq, Show)
+pub struct StyleRun {
+    pub start: u64
+    pub end: u64
+    pub marks: u8
+}
+
+@derive(Eq, Show)
+pub struct ParsedMarkdown {
+    pub runs: Vec<StyleRun>
+}
+
+pub fn ParsedMarkdown.empty() -> ParsedMarkdown {
+    ParsedMarkdown { runs: [] }
+}
+
+/// Counts words as a reader would, using Blood's `pkg/md` CommonMark + GFM
+/// parser (ignoring Markdown punctuation, list markers, task boxes, and link URLs,
+/// while treating intra-word formatting like `un**believ**able` as one word).
+pub fn count_words(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let in_word = false
+
+    let stream = md.EventStream.new(.Gfm)
+    stream.feed(std.bytes.of_str(text)) { batch, mut inlines =>
+        count_words_batch(batch, mut inlines, mut count, mut in_word)
+    }
+    stream.finish { batch, mut inlines =>
+        count_words_batch(batch, mut inlines, mut count, mut in_word)
+    }
+    if in_word { count += 1u64 }
+    count
+}
+
+priv fn count_words_batch(batch: md.Batch, mut inlines: md.Inlines, mut count: u64, mut in_word: bool) {
+    for ev in batch.events {
+        match ev {
+            .Heading { text: sp, .. } | .Para { text: sp, .. } => {
+                let slice = sp.slice(batch.text)
+                inlines.parse(slice) { inl =>
+                    match inl {
+                        .Text { text: b } | .Code { text: b } => {
+                            scan_word_bytes(b, mut count, mut in_word)
+                        }
+                        .Open { .. } | .Close { .. } | .Link { .. } | .EndLink
+                        | .Image { .. } | .EndImage | .Html { .. } => {}
+                        .Autolink { text: b, .. } => {
+                            scan_word_bytes(b, mut count, mut in_word)
+                        }
+                        .Break { .. } => {
+                            if in_word { count += 1u64; in_word = false }
+                        }
+                    }
+                }
+                if in_word { count += 1u64; in_word = false }
+            }
+            .Code { text: sp, .. } => {
+                scan_word_bytes(sp.slice(batch.text), mut count, mut in_word)
+                if in_word { count += 1u64; in_word = false }
+            }
+            .Table { text: sp, .. } => {
+                scan_word_bytes(sp.slice(batch.text), mut count, mut in_word)
+                if in_word { count += 1u64; in_word = false }
+            }
+            _ => {
+                if in_word { count += 1u64; in_word = false }
+            }
+        }
+    }
+}
+
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn scan_word_bytes(b: [u8], mut count: u64, mut in_word: bool) {
+    let i: u64 = 0u64
+    let n = b.len
+    while i < n {
+        let ch = b[i]
+        if ch < 128u8 {
+            if is_ascii_ws_byte(ch) {
+                if in_word {
+                    count += 1u64
+                    in_word = false
+                }
+            } else if is_ascii_word_byte(ch) {
+                in_word = true
+            }
+            i += 1u64
+        } else {
+            let tail = std.text.from_utf8_lossy(b[i..n])
+            let j: u64 = 0u64
+            while j < tail.len() {
+                let d = std.text.decode_char(tail, j)
+                j += d.len
+                let c = std.text.Char.check(d.c)
+                if c is .Some(uc) {
+                    if std.text.is_whitespace(uc) {
+                        if in_word {
+                            count += 1u64
+                            in_word = false
+                        }
+                    } else if std.text.is_alphanumeric(uc) {
+                        in_word = true
+                    }
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn mark_range(mut marks: Vec<u8>, start: u64, end: u64, bit: u8) {
+    let lo = if start > marks.len() { marks.len() } else { start }
+    let hi = if end > marks.len() { marks.len() } else { end }
+    let i = lo
+    while i < hi {
+        marks[i] = marks[i] | bit
+        i += 1u64
+    }
+}
+
+/// Analyzes `text` in one pass for both syntax-highlight runs and reader word count.
+pub fn analyze_markdown(text: str) -> (ParsedMarkdown, u64) {
+    if text.is_empty() {
+        return (ParsedMarkdown.empty(), 0u64)
+    }
+    let n = text.len()
+    let marks: Vec<u8> = Vec.filled(n, 0u8)
+    let code_mask: Vec<u8> = Vec.filled(n, 0u8)
+    let count: u64 = 0u64
+    let in_word = false
+
+    // 1. Single `pkg/md` EventStream pass for BOTH block-level syntax marks and word count.
+    let stream = md.EventStream.new(.Gfm)
+    stream.feed(std.bytes.of_str(text)) { batch, mut inlines =>
+        mark_blocks_batch(text, n, batch, mut marks, mut code_mask)
+        count_words_batch(batch, mut inlines, mut count, mut in_word)
+    }
+    stream.finish { batch, mut inlines =>
+        mark_blocks_batch(text, n, batch, mut marks, mut code_mask)
+        count_words_batch(batch, mut inlines, mut count, mut in_word)
+    }
+    if in_word { count += 1u64 }
+
+    // 2. Scan inline spans (`**`, `__`, `*`, `_`, `~~`, `` ` ``, `[a](b)`, `<url>`)
+    //    outside fenced/indented code blocks so delimiters + content share exact byte ranges.
+    scan_inlines_for_marks(text, code_mask, mut marks)
+
+    // 3. Coalesce adjacent bytes with identical non-zero mark bitmasks.
+    let runs: Vec<StyleRun> = []
+    let start: u64 = 0u64
+    while start < n {
+        let m = marks[start]
+        let end = start + 1u64
+        while end < n && marks[end] == m {
+            end += 1u64
+        }
+        if m != 0u8 {
+            runs.push(StyleRun { start, end, marks: m })
+        }
+        start = end
+    }
+    (ParsedMarkdown { runs }, count)
+}
+
+priv fn mark_blocks_batch(text: str, n: u64, batch: md.Batch, mut marks: Vec<u8>, mut code_mask: Vec<u8>) {
+    let len = batch.events.len
+    for idx in 0u64..len {
+        let ev = batch.events[idx]
+        let src = batch.sources[idx]
+        let s0 = if src.start > n { n } else { src.start }
+        let s1 = if src.end > n { n } else { src.end }
+        match ev {
+            .Heading { .. } => {
+                mark_range(mut marks, s0, s1, MD_HEADING)
+            }
+            .Code { .. } => {
+                mark_range(mut marks, s0, s1, MD_CODE)
+                mark_range(mut code_mask, s0, s1, 1u8)
+            }
+            .Quote { .. } => {
+                mark_range(mut marks, s0, s1, MD_QUOTE)
+            }
+            .Rule => {
+                mark_range(mut marks, s0, s1, MD_MARKER)
+            }
+            .Item { task, .. } => {
+                mark_item_markers(text, s0, s1, task, mut marks)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn mark_item_markers(text: str, s0: u64, s1: u64, task: md.TaskState, mut marks: Vec<u8>) {
+    let i = s0
+    while i < s1 && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '>') {
+        i += 1u64
+    }
+    let b_start = i
+    while i < s1 && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\n' {
+        i += 1u64
+    }
+    mark_range(mut marks, b_start, i, MD_MARKER)
+    if !(task is .None) {
+        while i < s1 && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i + 3u64 <= s1 && text.byte(i) == '[' && text.byte(i + 2u64) == ']' {
+            mark_range(mut marks, i, i + 3u64, MD_MARKER)
+        }
+    }
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_punct_byte(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8) || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8) || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn find_closing_ticks(text: str, from: u64, limit: u64, count: u64) -> Option<u64> {
+    let i = from
+    while i < limit {
+        if text.byte(i) == '`' {
+            let run: u64 = 0u64
+            while i + run < limit && text.byte(i + run) == '`' {
+                run += 1u64
+            }
+            if run == count {
+                return .Some(i)
+            }
+            i += run
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn scan_inlines_for_marks(text: str, code_mask: Vec<u8>, mut marks: Vec<u8>) {
+    let n = text.len()
+    let line_start: u64 = 0u64
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && text.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        if line_start < line_end && code_mask[line_start] == 0u8 {
+            scan_inline_span(text, line_start, line_end, mut marks)
+        }
+        line_start = if line_end < n { line_end + 1u64 } else { n }
+    }
+}
+
+priv fn scan_inline_span(text: str, start: u64, end: u64, mut marks: Vec<u8>) {
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' && i + 1u64 < end && is_ascii_punct_byte(text.byte(i + 1u64)) {
+            i += 2u64
+            continue
+        }
+        // Inline code spans `` `...` ``
+        if b == '`' {
+            let ticks: u64 = 0u64
+            while i + ticks < end && text.byte(i + ticks) == '`' {
+                ticks += 1u64
+            }
+            if find_closing_ticks(text, i + ticks, end, ticks) is .Some(close_at) {
+                let close_end = close_at + ticks
+                mark_range(mut marks, i, close_end, MD_CODE)
+                i = close_end
+                continue
+            }
+            i += ticks
+            continue
+        }
+        // Links `[label](url)` and images `![alt](url)`
+        if b == '[' || (b == '!' && i + 1u64 < end && text.byte(i + 1u64) == '[') {
+            let open_br = if b == '!' { i + 1u64 } else { i }
+            if find_inline_link(text, open_br, end) is .Some((close_br, close_paren)) {
+                mark_range(mut marks, i, close_paren + 1u64, MD_LINK)
+                // Also highlight inline formatting inside the link label.
+                scan_inline_span(text, open_br + 1u64, close_br, mut marks)
+                i = close_paren + 1u64
+                continue
+            }
+        }
+        // Angle-bracket autolink `<https://...>` or `<a@b.c>`
+        if b == '<' {
+            if find_angle_link(text, i, end) is .Some(close_gt) {
+                mark_range(mut marks, i, close_gt + 1u64, MD_LINK)
+                i = close_gt + 1u64
+                continue
+            }
+        }
+        // Strikethrough `~~...~~`
+        if b == '~' && i + 1u64 < end && text.byte(i + 1u64) == '~' {
+            if find_delim_close(text, i + 2u64, end, '~', 2u64) is .Some(close_at) {
+                mark_range(mut marks, i, close_at + 2u64, MD_STRIKE)
+                scan_inline_span(text, i + 2u64, close_at, mut marks)
+                i = close_at + 2u64
+                continue
+            }
+        }
+        // Bold+Italic `***...***` / `___...___`
+        if (b == '*' || b == '_') && i + 2u64 < end && text.byte(i + 1u64) == b && text.byte(i + 2u64) == b {
+            let intraword_ok = b == '*' || i == start || !is_ascii_word_byte(text.byte(i - 1u64))
+            if intraword_ok {
+                if find_delim_close(text, i + 3u64, end, b, 3u64) is .Some(close_at) {
+                    let close_end = close_at + 3u64
+                    mark_range(mut marks, i, close_end, MD_STRONG | MD_EMPHASIS)
+                    scan_inline_span(text, i + 3u64, close_at, mut marks)
+                    i = close_end
+                    continue
+                }
+            }
+        }
+        // Strong `**...**` / `__...__`
+        if (b == '*' || b == '_') && i + 1u64 < end && text.byte(i + 1u64) == b {
+            let intraword_ok = b == '*' || i == start || !is_ascii_word_byte(text.byte(i - 1u64))
+            if intraword_ok {
+                if find_delim_close(text, i + 2u64, end, b, 2u64) is .Some(close_at) {
+                    let close_end = close_at + 2u64
+                    if b == '*' || close_end == end || !is_ascii_word_byte(text.byte(close_end)) {
+                        mark_range(mut marks, i, close_end, MD_STRONG)
+                        scan_inline_span(text, i + 2u64, close_at, mut marks)
+                        i = close_end
+                        continue
+                    }
+                }
+            }
+        }
+        // Emphasis `*...*` / `_..._`
+        if b == '*' || b == '_' {
+            let intraword_ok = b == '*' || i == start || !is_ascii_word_byte(text.byte(i - 1u64))
+            if intraword_ok && i + 1u64 < end && text.byte(i + 1u64) != ' ' && text.byte(i + 1u64) != b {
+                if find_delim_close(text, i + 1u64, end, b, 1u64) is .Some(close_at) {
+                    let close_end = close_at + 1u64
+                    if b == '*' || close_end == end || !is_ascii_word_byte(text.byte(close_end)) {
+                        mark_range(mut marks, i, close_end, MD_EMPHASIS)
+                        scan_inline_span(text, i + 1u64, close_at, mut marks)
+                        i = close_end
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn find_delim_close(text: str, from: u64, end: u64, ch: u8, count: u64) -> Option<u64> {
+    if from >= end || text.byte(from) == ' ' || text.byte(from) == '\t' {
+        return .None
+    }
+    let i = from
+    while i + count <= end {
+        let b = text.byte(i)
+        if b == '\\' && i + 1u64 < end {
+            i += 2u64
+            continue
+        }
+        if b == '`' {
+            let ticks: u64 = 0u64
+            while i + ticks < end && text.byte(i + ticks) == '`' { ticks += 1u64 }
+            if find_closing_ticks(text, i + ticks, end, ticks) is .Some(cl) {
+                i = cl + ticks
+                continue
+            }
+            i += ticks
+            continue
+        }
+        if b == ch {
+            let run: u64 = 0u64
+            while i + run < end && text.byte(i + run) == ch { run += 1u64 }
+            if run >= count && i > from && text.byte(i - 1u64) != ' ' && text.byte(i - 1u64) != '\t' {
+                return .Some(i + run - count)
+            }
+            i += run
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_inline_link(text: str, open_br: u64, end: u64) -> Option<(u64, u64)> {
+    let i = open_br + 1u64
+    let depth: u64 = 1u64
+    let close_br: u64 = 0u64
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' && i + 1u64 < end { i += 2u64; continue }
+        if b == '[' { depth += 1u64 }
+        else if b == ']' {
+            depth -= 1u64
+            if depth == 0u64 { close_br = i; break }
+        }
+        i += 1u64
+    }
+    if depth != 0u64 || close_br + 1u64 >= end || text.byte(close_br + 1u64) != '(' {
+        return .None
+    }
+    let j = close_br + 2u64
+    let pdepth: u64 = 1u64
+    while j < end {
+        let b = text.byte(j)
+        if b == '\\' && j + 1u64 < end { j += 2u64; continue }
+        if b == '(' { pdepth += 1u64 }
+        else if b == ')' {
+            pdepth -= 1u64
+            if pdepth == 0u64 { return .Some((close_br, j)) }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_angle_link(text: str, open_lt: u64, end: u64) -> Option<u64> {
+    let i = open_lt + 1u64
+    let saw_colon = false
+    let saw_at = false
+    while i < end {
+        let b = text.byte(i)
+        if b == '>' {
+            if (saw_colon || saw_at) && i > open_lt + 3u64 {
+                return .Some(i)
+            }
+            return .None
+        }
+        if b == ' ' || b == '\t' || b == '<' || b == '\n' {
+            return .None
+        }
+        if b == ':' { saw_colon = true }
+        if b == '@' { saw_at = true }
+        i += 1u64
+    }
+    .None
+}
+
+/// Converts a Markdown note to plain text matching Brouyon's "Copy as text"
+/// rules: strips `#` headings, emphasis/strong/strike delimiters, inline code
+/// backticks, fenced code fences, escapes, and HTML entities; turns inline links
+/// into `label (url)` while keeping lists, tasks, quotes, indentation, and line breaks.
+pub fn plain_text(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let out = std.text.with_capacity(text.len())
+    let n = text.len()
+    let pos: u64 = 0u64
+    let in_fence = false
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+
+    while pos < n {
+        let line_end = pos
+        while line_end < n && text.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let has_nl = line_end < n
+        let raw_end = if line_end > pos && text.byte(line_end - 1u64) == '\r' {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let line = text[pos..raw_end].clone()
+        let nl_str = if has_nl {
+            if raw_end < line_end { "\r\n" } else { "\n" }
+        } else {
+            ""
+        }
+
+        // Check for fenced code opening/closing (possibly after quote/list prefix).
+        let (prefix_end, maybe_fence_ch, maybe_fence_len) = detect_fence_line(line)
+        if !in_fence && maybe_fence_len >= 3u64 {
+            in_fence = true
+            fence_ch = maybe_fence_ch
+            fence_len = maybe_fence_len
+            let _ = prefix_end
+            pos = if has_nl { line_end + 1u64 } else { n }
+            continue
+        }
+        if in_fence {
+            if maybe_fence_len >= fence_len && maybe_fence_ch == fence_ch
+                && line[prefix_end + maybe_fence_len..line.len()].clone().trim().is_empty() {
+                in_fence = false
+                pos = if has_nl { line_end + 1u64 } else { n }
+                continue
+            }
+            out.push(line)
+            out.push(nl_str)
+            pos = if has_nl { line_end + 1u64 } else { n }
+            continue
+        }
+
+        // Indented code block (4 spaces or tab at top level): keep verbatim.
+        if line.starts_with("    ") || line.starts_with("\t") {
+            out.push(line)
+            out.push(nl_str)
+            pos = if has_nl { line_end + 1u64 } else { n }
+            continue
+        }
+
+        // Setext heading underline `===` or `---` right after a non-empty heading line:
+        // drop the underline line if previous output was a heading paragraph.
+        let stripped_line = strip_atx_heading(line)
+        let stripped_inlines = strip_inlines(stripped_line)
+
+        // Two trailing spaces or trailing backslash represent a Markdown hard break.
+        let trimmed_hard = strip_hard_break_suffix(stripped_inlines, has_nl)
+        out.push(trimmed_hard)
+        out.push(nl_str)
+
+        pos = if has_nl { line_end + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn detect_fence_line(line: str) -> (u64, u8, u64) {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '>') {
+        i += 1u64
+    }
+    if i >= n { return (i, 0u8, 0u64) }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return (i, 0u8, 0u64) }
+    let run: u64 = 0u64
+    while i + run < n && line.byte(i + run) == ch {
+        run += 1u64
+    }
+    if run < 3u64 { return (i, 0u8, 0u64) }
+    // Backtick info strings cannot contain backticks.
+    if ch == '`' {
+        for j in (i + run)..n {
+            if line.byte(j) == '`' { return (i, 0u8, 0u64) }
+        }
+    }
+    (i, ch, run)
+}
+
+priv fn strip_atx_heading(line: str) -> str {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && i < 3u64 && line.byte(i) == ' ' { i += 1u64 }
+    let hashes: u64 = 0u64
+    while i + hashes < n && line.byte(i + hashes) == '#' { hashes += 1u64 }
+    if hashes == 0u64 || hashes > 6u64 {
+        return line.clone()
+    }
+    let after = i + hashes
+    if after < n && line.byte(after) != ' ' && line.byte(after) != '\t' {
+        return line.clone()
+    }
+    while after < n && (line.byte(after) == ' ' || line.byte(after) == '\t') {
+        after += 1u64
+    }
+    let end = n
+    while end > after && (line.byte(end - 1u64) == ' ' || line.byte(end - 1u64) == '\t') {
+        end -= 1u64
+    }
+    // Strip optional closing `#` sequence preceded by space.
+    let trail = end
+    while trail > after && line.byte(trail - 1u64) == '#' { trail -= 1u64 }
+    if trail < end && (trail == after || line.byte(trail - 1u64) == ' ' || line.byte(trail - 1u64) == '\t') {
+        end = trail
+        while end > after && (line.byte(end - 1u64) == ' ' || line.byte(end - 1u64) == '\t') {
+            end -= 1u64
+        }
+    }
+    line[after..end].clone()
+}
+
+priv fn strip_hard_break_suffix(s: str, has_nl: bool) -> str {
+    if !has_nl || s.is_empty() { return s.clone() }
+    if s.ends_with("\\") {
+        return s[0u64..s.len() - 1u64].clone()
+    }
+    if s.ends_with("  ") {
+        let end = s.len()
+        while end > 0u64 && s.byte(end - 1u64) == ' ' { end -= 1u64 }
+        return s[0u64..end].clone()
+    }
+    s.clone()
+}
+
+priv fn strip_inlines(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    strip_inline_slice(s, 0u64, s.len(), mut out)
+    out
+}
+
+priv fn extract_link_dest(raw_dest: str) -> str {
+    let trimmed = raw_dest.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("<") {
+        let gt = trimmed.find(">") catch { NotFound { .. } => 0u64 }
+        if gt > 0u64 {
+            return trimmed[1u64..gt].clone()
+        }
+    }
+    let end: u64 = 0u64
+    while end < trimmed.len() && trimmed.byte(end) != ' ' && trimmed.byte(end) != '\t' {
+        end += 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn strip_inline_slice(s: str, start: u64, end: u64, mut out: str) {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        // Backslash escape of ASCII punctuation
+        if b == '\\' && i + 1u64 < end && is_ascii_punct_byte(s.byte(i + 1u64)) {
+            let next_b = s.byte(i + 1u64)
+            if next_b < 128u8 { out.push_byte(next_b) }
+            i += 2u64
+            continue
+        }
+        // Common HTML entities via quick decode
+        if b == '&' {
+            if decode_entity_at(s, i, end) is .Some((decoded, next_i)) {
+                out.push(decoded)
+                i = next_i
+                continue
+            }
+        }
+        // Inline code spans
+        if b == '`' {
+            let ticks: u64 = 0u64
+            while i + ticks < end && s.byte(i + ticks) == '`' { ticks += 1u64 }
+            if find_closing_ticks(s, i + ticks, end, ticks) is .Some(close_at) {
+                let inner = s[i + ticks..close_at].clone()
+                if inner.len() >= 2u64 && inner.byte(0u64) == ' ' && inner.byte(inner.len() - 1u64) == ' ' && !inner.trim().is_empty() {
+                    out.push(inner[1u64..inner.len() - 1u64].clone())
+                } else {
+                    out.push(inner)
+                }
+                i = close_at + ticks
+                continue
+            }
+        }
+        // Inline link `[label](url)` or image `![alt](url)`
+        if b == '[' || (b == '!' && i + 1u64 < end && s.byte(i + 1u64) == '[') {
+            let open_br = if b == '!' { i + 1u64 } else { i }
+            if find_inline_link(s, open_br, end) is .Some((close_br, close_paren)) {
+                let label = std.text.with_capacity(close_br - open_br)
+                strip_inline_slice(s, open_br + 1u64, close_br, mut label)
+                let dest = extract_link_dest(s[close_br + 2u64..close_paren].clone())
+                if label.is_empty() {
+                    out.push(dest)
+                } else if dest.is_empty() || dest == label {
+                    out.push(label)
+                } else {
+                    out.push("$label ($dest)")
+                }
+                i = close_paren + 1u64
+                continue
+            }
+        }
+        // Angle-bracket autolink `<https://...>`
+        if b == '<' {
+            if find_angle_link(s, i, end) is .Some(close_gt) {
+                out.push(s[i + 1u64..close_gt].clone())
+                i = close_gt + 1u64
+                continue
+            }
+        }
+        // Strikethrough `~~...~~`
+        if b == '~' && i + 1u64 < end && s.byte(i + 1u64) == '~' {
+            if find_delim_close(s, i + 2u64, end, '~', 2u64) is .Some(close_at) {
+                strip_inline_slice(s, i + 2u64, close_at, mut out)
+                i = close_at + 2u64
+                continue
+            }
+        }
+        // Triple `***` / `___`
+        if (b == '*' || b == '_') && i + 2u64 < end && s.byte(i + 1u64) == b && s.byte(i + 2u64) == b {
+            let ok = b == '*' || i == start || !is_ascii_word_byte(s.byte(i - 1u64))
+            if ok {
+                if find_delim_close(s, i + 3u64, end, b, 3u64) is .Some(close_at) {
+                    strip_inline_slice(s, i + 3u64, close_at, mut out)
+                    i = close_at + 3u64
+                    continue
+                }
+            }
+        }
+        // Strong `**` / `__`
+        if (b == '*' || b == '_') && i + 1u64 < end && s.byte(i + 1u64) == b {
+            let ok = b == '*' || i == start || !is_ascii_word_byte(s.byte(i - 1u64))
+            if ok {
+                if find_delim_close(s, i + 2u64, end, b, 2u64) is .Some(close_at) {
+                    let close_end = close_at + 2u64
+                    if b == '*' || close_end == end || !is_ascii_word_byte(s.byte(close_end)) {
+                        strip_inline_slice(s, i + 2u64, close_at, mut out)
+                        i = close_end
+                        continue
+                    }
+                }
+            }
+        }
+        // Emphasis `*` / `_`
+        if b == '*' || b == '_' {
+            let ok = b == '*' || i == start || !is_ascii_word_byte(s.byte(i - 1u64))
+            if ok && i + 1u64 < end && s.byte(i + 1u64) != ' ' && s.byte(i + 1u64) != b {
+                if find_delim_close(s, i + 1u64, end, b, 1u64) is .Some(close_at) {
+                    let close_end = close_at + 1u64
+                    if b == '*' || close_end == end || !is_ascii_word_byte(s.byte(close_end)) {
+                        strip_inline_slice(s, i + 1u64, close_at, mut out)
+                        i = close_end
+                        continue
+                    }
+                }
+            }
+        }
+        // Copy one UTF-8 scalar cleanly.
+        let d = std.text.decode_char(s, i)
+        out.push(s[i..i + d.len].clone())
+        i += d.len
+    }
+}
+
+priv fn decode_entity_at(s: str, at: u64, end: u64) -> Option<(str, u64)> {
+    let semi = at + 1u64
+    let limit = if at + 16u64 < end { at + 16u64 } else { end }
+    while semi < limit && s.byte(semi) != ';' {
+        semi += 1u64
+    }
+    if semi >= limit || s.byte(semi) != ';' {
+        return .None
+    }
+    let name = s[at + 1u64..semi].clone()
+    let decoded = if name == "amp" { "&" }
+        else if name == "lt" { "<" }
+        else if name == "gt" { ">" }
+        else if name == "quot" { "\"" }
+        else if name == "apos" { "'" }
+        else if name == "nbsp" { " " }
+        else if name == "copy" { "©" }
+        else if name == "mdash" { "—" }
+        else if name == "ndash" { "–" }
+        else if name == "hellip" { "…" }
+        else { return .None }
+    .Some((decoded, semi + 1u64))
+}
+
+/// Contiguous styled byte segment covering a slice of a logical line.
+@derive(Copy, Eq, Show)
+pub struct LineSegment {
+    pub start: u64
+    pub end: u64
+    pub marks: u8
+}
+
+/// Splits `[range_start, range_end)` completely in order into contiguous `LineSegment`s.
+pub fn segments_in_range(parsed: ParsedMarkdown, range_start: u64, range_end: u64) -> Vec<LineSegment> {
+    let out: Vec<LineSegment> = []
+    if range_start >= range_end {
+        return out
+    }
+    let runs = parsed.runs
+    let lo: u64 = 0u64
+    let hi = runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if runs[mid].end <= range_start {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let pos = range_start
+    let i = lo
+    while i < runs.len() {
+        let run = runs[i]
+        if run.start >= range_end {
+            break
+        }
+        let s = if run.start > pos { run.start } else { pos }
+        if s > pos {
+            out.push(LineSegment { start: pos, end: s, marks: 0u8 })
+        }
+        let e = if run.end < range_end { run.end } else { range_end }
+        if e > s {
+            out.push(LineSegment { start: s, end: e, marks: run.marks })
+            pos = e
+        }
+        i += 1u64
+    }
+    if pos < range_end {
+        out.push(LineSegment { start: pos, end: range_end, marks: 0u8 })
+    }
+    out
+}

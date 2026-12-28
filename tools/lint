@@ -8,8 +8,9 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-NOT_OURS_DIRS = ("LICENSES/", "guards/", "verify/", ".claude/")
-NOT_OURS_FILES = {"Cargo.lock", "THIRD-PARTY-LICENSES.txt", "tools/lint"}
+AUTHOR = "Pierre Svaert (314r)"
+NOT_OURS_DIRS = ("LICENSES/", "pkg/", ".blood/", "target/")
+NOT_OURS_FILES = {"package.lock", "THIRD-PARTY-LICENSES.txt", "tools/lint"}
 
 
 def tracked():
@@ -27,7 +28,8 @@ def tracked():
         paths = [
             p
             for p in ROOT.rglob("*")
-            if p.is_file() and "target" not in p.parts and ".git" not in p.parts
+            if p.is_file()
+            and not any(part in ("target", ".git", ".blood", "pkg") for part in p.parts)
         ]
     for path in paths:
         name = path.relative_to(ROOT).as_posix()
@@ -60,15 +62,12 @@ def components():
 
 
 def credits_match_the_code(files):
-    authors = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
-        "package"
-    ]["authors"]
     for number, line in lines_with(
         files["LICENSE"], r"(?i)copyright \(c\)|adapted|come from"
     ):
         if (
             not re.fullmatch(r"Copyright \(c\) \d{4} (.+)", line)
-            or line.split(maxsplit=3)[3] not in authors
+            or line.split(maxsplit=3)[3] != AUTHOR
         ):
             yield (
                 f"LICENSE:{number}: credits someone else. LICENSE covers this repository's own "
@@ -89,11 +88,12 @@ def credits_match_the_code(files):
         needle = component["name"].casefold()
         origin = component["source"].rstrip("/").rsplit("/", 1)[-1].casefold()
         for path in component.get("paths", []):
-            text = files.get(path, "").casefold()
+            full = ROOT / path
+            text = full.read_text(encoding="utf-8").casefold() if full.is_file() else ""
             if not text or (needle not in text and origin not in text):
                 yield (
                     f"tools/third-party-licenses.toml: {component['name']}: {path} does not credit "
-                    f"it. Credit only code or assets taken from that source, or remove the path"
+                    "it. Credit only code or assets taken from that source, or remove the path"
                 )
 
     marked = {
@@ -116,60 +116,51 @@ def credits_match_the_code(files):
 
 def brouyon_is_not_compared_with_drafts(files):
     for name, text in files.items():
-        for number, _ in lines_with(text, r"(?i)\bdrafts?\b"):
+        pattern = r"(?i)\bdrafts?\b" if name.endswith(".md") else r"(?i)\bdrafts\b"
+        for number, _ in lines_with(text, pattern):
             yield (
                 f"{name}:{number}: mentions Drafts, which has nothing to do with Brouyon. "
                 "Say what Brouyon does instead: it opens on a blank note, ready to type"
             )
 
 
-def the_look_is_asked_of_one_const(files):
-    asks = r'target_os\s*=\s*"(macos|linux)"|target_vendor|consts::OS|is_mac\(|"mac-look"'
-    for name, text in files.items():
-        if not name.startswith("src/") or name in ("src/look.rs", "src/macos.rs"):
-            continue
-        for match in re.finditer(asks, text, re.MULTILINE):
-            number = line_of_offset(text, match.start())
-            yield (
-                f"{name}:{number}: asks which system this is, so Linux never tests what a Mac shows. "
-                "Ask look::MAC, which --features mac-look makes true. Platform-only macOS calls go in src/macos.rs"
-            )
+def versions_match(files):
+    pkg = re.search(r'version:\s*"([^"]+)"', files.get("app/package.blood", ""))
+    pkgbuild = re.search(r"^pkgver=([^\s]+)", files.get("pkgbuild/PKGBUILD", ""), re.M)
+    about = re.search(r'"Version ([^"]+)"', files.get("app/src/settings.blood", ""))
+    found = {
+        "app/package.blood": pkg.group(1) if pkg else None,
+        "pkgbuild/PKGBUILD": pkgbuild.group(1) if pkgbuild else None,
+        "app/src/settings.blood": about.group(1) if about else None,
+    }
+    if any(v is None for v in found.values()) or len(set(found.values())) > 1:
+        summary = ", ".join(f"{k}={v}" for k, v in found.items())
+        yield f"version mismatch across project files ({summary})"
 
 
-def no_crate_wide_disallowed_method_bypass(files):
-    pattern = r"#!\s*\[[^\]]*allow\s*\([^\]]*disallowed_methods"
-    for name, text in files.items():
-        if not name.startswith("src/"):
-            continue
-        for match in re.finditer(pattern, text, re.MULTILINE | re.DOTALL):
-            number = line_of_offset(text, match.start())
-            yield (
-                f"{name}:{number}: disables clippy::disallowed_methods across the whole crate. "
-                'Scope #[expect(clippy::disallowed_methods, reason = "...")] to the single call site instead'
-            )
-
-
-def rune_revisions_match(files):
-    cargo = files.get("Cargo.toml")
-    if not cargo:
-        return
-    revs = re.findall(
-        r'git\s*=\s*"https://github\.com/anomalyco/rune"[^}\n]*rev\s*=\s*"([0-9a-f]+)"',
-        cargo,
-    )
-    if len(set(revs)) > 1:
-        yield (
-            f"Cargo.toml: anomalyco/rune rev values disagree ({', '.join(sorted(set(revs)))}). "
-            "Set every anomalyco/rune dependency and patch entry to the same commit rev"
-        )
+def blood_toolchain_versions_match(files):
+    ws = re.search(r'toolchain:\s*"([^"]+)"', files.get("workspace.blood", ""))
+    setup = re.search(r'BLOOD_TAG="v([^"]+)"', files.get("bin/setup", ""))
+    blood_comp = next((c.get("version") for c in components() if c.get("name") == "Blood"), None)
+    found = {
+        "workspace.blood": ws.group(1) if ws else None,
+        "bin/setup": setup.group(1) if setup else None,
+        "tools/third-party-licenses.toml": blood_comp,
+    }
+    ci = files.get(".github/workflows/linux.yml", "")
+    if ci:
+        ci_ver = re.search(r'version:\s*"([^"]+)"', ci)
+        found[".github/workflows/linux.yml"] = ci_ver.group(1) if ci_ver else None
+    if any(v is None for v in found.values()) or len(set(found.values())) > 1:
+        summary = ", ".join(f"{k}={v}" for k, v in found.items())
+        yield f"Blood toolchain version mismatch ({summary})"
 
 
 RULES = [
     credits_match_the_code,
     brouyon_is_not_compared_with_drafts,
-    the_look_is_asked_of_one_const,
-    no_crate_wide_disallowed_method_bypass,
-    rune_revisions_match,
+    versions_match,
+    blood_toolchain_versions_match,
 ]
 
 

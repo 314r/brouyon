@@ -1,0 +1,187 @@
+namespace brouyon
+
+/// Non-blocking folder watcher wrapping Blood's pure-Blood Linux `pkg/watch`
+/// (`inotify` + `epoll`). Automatically ignores Brouyon's `.~*` temp files and
+/// re-arms directories that are replaced or created later (e.g. Omarchy theme switch).
+pub linear struct FolderWatcher {
+    priv inner: Option<watch.Watch>
+    priv folders: Vec<str>
+    priv parents: bool
+    priv armed_ids: Vec<(str, u64, u64)>
+}
+
+pub fn FolderWatcher.open(move folders: Vec<str>, parents: bool) -> FolderWatcher needs { std.sys.Fs } {
+    let cfg = watch.Config {
+        ignore: [".~*"]
+        coalesce_ms: 40u64
+        gitignore: false
+    }
+    let inner: Option<watch.Watch> = try {
+        Option.Some(watch.Watch.open(move cfg)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let fw = FolderWatcher {
+        inner: move inner
+        folders: move folders
+        parents
+        armed_ids: []
+    }
+    fw.arm()
+    move fw
+}
+
+pub fn FolderWatcher.close(move fw: FolderWatcher) needs { std.sys.Fs } {
+    let FolderWatcher { inner, .. } = move fw
+    if move inner is .Some(w) {
+        watch.Watch.close(move w)
+    }
+}
+
+priv fn FolderWatcher.set_inner(mut fw: FolderWatcher, move next: Option<watch.Watch>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut fw.inner, move next)
+    if move old is .Some(prev) {
+        watch.Watch.close(move prev)
+    }
+}
+
+pub fn FolderWatcher.arm(mut fw: FolderWatcher) needs { std.sys.Fs } {
+    let mut_watch = std.mem.replace(mut fw.inner, Option.None)
+    let .Some(w) = move mut_watch else { return }
+    let wanted: Vec<(str, u64, u64)> = []
+    for folder in fw.folders {
+        if !fw.parents {
+            add_dir_id(folder, mut wanted)
+            continue
+        }
+        // Watch the folder itself if it exists, or its nearest existing ancestor, plus its parent.
+        let cur = folder.clone()
+        let found_exact = false
+        loop {
+            if is_existing_dir(cur) {
+                add_dir_id(cur, mut wanted)
+                if cur == folder {
+                    found_exact = true
+                }
+                break
+            }
+            let .Some(p) = path_parent(cur) else { break }
+            if p == cur { break }
+            cur = p
+        }
+        if found_exact {
+            if path_parent(folder) is .Some(parent_dir) {
+                add_dir_id(parent_dir, mut wanted)
+            }
+        }
+    }
+
+    let need_reopen = false
+    for prev in fw.armed_ids {
+        let still_same = false
+        for next in wanted {
+            if next.0 == prev.0 && next.1 == prev.1 && next.2 == prev.2 {
+                still_same = true
+                break
+            }
+        }
+        if !still_same {
+            need_reopen = true
+            break
+        }
+    }
+
+    if need_reopen {
+        watch.Watch.close(move w)
+        let cfg = watch.Config { ignore: [".~*"], coalesce_ms: 40u64, gitignore: false }
+        let fresh: Option<watch.Watch> = try {
+            Option.Some(watch.Watch.open(move cfg)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(nw) = move fresh else {
+            fw.armed_ids.clear()
+            return
+        }
+        fw.armed_ids.clear()
+        for item in wanted {
+            if nw.attach(item.0) is .Some(_) {
+                fw.armed_ids.push(item.clone())
+            }
+        }
+        fw.set_inner(.Some(move nw))
+        return
+    }
+
+    for item in wanted {
+        let already = false
+        for prev in fw.armed_ids {
+            if prev.0 == item.0 {
+                already = true
+                break
+            }
+        }
+        if !already {
+            if w.attach(item.0) is .Some(_) {
+                fw.armed_ids.push(item.clone())
+            }
+        }
+    }
+    fw.set_inner(.Some(move w))
+}
+
+/// Non-blocking poll: drains any queued events (ignoring `.~` temp files) and returns
+/// `true` if a relevant filesystem change occurred.
+pub fn FolderWatcher.poll_changed(mut fw: FolderWatcher) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let mut_watch = std.mem.replace(mut fw.inner, Option.None)
+    let .Some(w) = move mut_watch else { return false }
+    let batch: Vec<watch.Event> = []
+    let over: Vec<watch.Overflow> = []
+    let count = try {
+        w.next_batch(mut batch, 0u64)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let over_n = w.take_overflow(mut over)
+    fw.set_inner(.Some(move w))
+
+    let changed = over_n > 0u64
+    if !changed && count > 0u64 {
+        for ev in batch {
+            if !is_temp_event_path(ev.path) {
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        fw.arm()
+    }
+    changed
+}
+
+priv fn is_temp_event_path(path: str) -> bool {
+    match path_file_name(path) {
+        .Some(name) => name.starts_with(TEMP_PREFIX)
+        .None => false
+    }
+}
+
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn add_dir_id(path: str, mut out: Vec<(str, u64, u64)>) needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return }
+    if !(st.kind is .Dir) { return }
+    for existing in out {
+        if existing.0 == resolved { return }
+    }
+    out.push((resolved, st.dev, st.inode))
+}

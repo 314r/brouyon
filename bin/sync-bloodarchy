@@ -1,0 +1,24 @@
+#!/bin/sh
+# Syncs a local Bloodarchy checkout (when BLOODARCHY_DIR is set) into gitignored
+# pkg/bloodarchy/ so it compiles as a workspace member (Blood v0.0.19 rejects
+# out-of-checkout workspace members and symlinked package paths). Otherwise
+# keeps pkg/bloodarchy/ as fetched by bin/setup.
+set -eu
+
+cd "$(dirname "$0")/.."
+
+if [ -n "${BLOODARCHY_DIR:-}" ]; then
+    src="$BLOODARCHY_DIR"
+    if [ ! -f "$src/package.blood" ] || [ ! -d "$src/src" ]; then
+        echo "error: expected Bloodarchy checkout at $src (from BLOODARCHY_DIR)" >&2
+        exit 1
+    fi
+    mkdir -p pkg/bloodarchy
+    rsync -a --delete "$src/package.blood" "$src/src" pkg/bloodarchy/
+    exit 0
+fi
+
+if [ ! -f "pkg/bloodarchy/package.blood" ] || [ ! -d "pkg/bloodarchy/src" ]; then
+    echo "error: pkg/bloodarchy is missing; run ./bin/setup (or set BLOODARCHY_DIR)" >&2
+    exit 1
+fi

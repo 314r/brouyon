@@ -1,0 +1,2362 @@
+namespace brouyon
+
+pub const BAR_HEIGHT_REM: f32 = 2.5
+pub const SAVE_DELAY_NS: u64 = 400_000_000u64
+pub const COPIED_NOTICE_NS: u64 = 2_000_000_000u64
+pub const CHANGE_NOTICE_NS: u64 = 8_000_000_000u64
+pub const WATCH_POLL_NS: u64 = 200_000_000u64
+pub const REPO_URL: str = "https://github.com/314r/brouyon"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WinId {
+    Main
+    Settings
+}
+
+@derive(Eq, Show)
+pub enum Selection {
+    Blank
+    Note { id: str }
+    Trashed { id: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowEntry {
+    Blank
+    Note { idx: u64 }
+    Trashed { idx: u64 }
+}
+
+pub fn Selection.in_trash(sel: Selection) -> bool {
+    sel is .Trashed { .. }
+}
+
+pub struct Loaded {
+    pub text: str
+    pub modified: std.time.Timestamp
+}
+
+@derive(Eq, Show)
+pub enum Flushed {
+    Nothing
+    Wrote { id: str }
+    Removed
+    KeptTheirs
+    KeptBoth { id: str }
+}
+
+@derive(Eq, Show)
+pub enum Confirm {
+    DeleteForever { id: str, shown: str }
+    EmptyTrash
+}
+
+/// Deferred I/O and host effects queued by pure `Brouyon.on` and executed outside
+/// `Runner.next` in `main.blood` (or directly in unit/integration tests).
+@derive(Eq, Show)
+pub enum AppEffect {
+    Flush
+    FlushAndSelect { target: Selection }
+    FlushAndTrash
+    FlushAndRestore { id: str }
+    FlushAndShowTrash
+    FlushAndStep { down: bool }
+    FlushAndConfirm { confirm: Confirm }
+    FlushAndSetNotesDir { dir: Option<NotesDir> }
+    SyncWithDisk
+    SetTheme { mode: ThemeMode }
+    SetCopyAs { format: CopyFormat }
+    SetTextPercent { percent: bloodarchy.TextPercent }
+    SetIdle { idle: Option<IdleDelay> }
+    WriteClipboard { text: str }
+    ReadClipboardForPaste
+    OpenSystem { target: str }
+    ChooseFolder
+    CloseMain
+    QuitApp
+    PollWatchers
+    PollHyprland
+    SyncIcons { win: WinId }
+}
+
+pub enum Msg {
+    EditorInput { ev: ui.InputEvent }
+    SidebarWheel { dy: f32, view_h: f32 }
+    FilterChange { change: ui.FieldChange }
+    FilterEnter
+    SelectRow { target: Selection }
+    NewNote
+    OpenFilter
+    CloseFilter
+    ShowNotes
+    ShowTrash
+    ToggleTrash
+    StepNote { down: bool }
+    CopyNote { format: CopyFormat }
+    ToggleCopyMenu
+    CloseCopyMenu
+    CopyMenuMove { delta: i64 }
+    CopyMenuConfirm
+    MoveToTrash
+    Restore { id: str }
+    AskDeleteForever { id: str }
+    AskEmptyTrash
+    AnswerConfirm { confirmed: bool }
+    ToggleShortcuts
+    CloseShortcuts
+    GoBack
+    OpenSettings
+    CloseSettings
+    SelectSettingsSection { section: SettingsSection }
+    SetTheme { mode: ThemeMode }
+    SetTextPercent { percent: bloodarchy.TextPercent }
+    IncreaseTextSize
+    DecreaseTextSize
+    ResetTextSize
+    ToggleIdleDropdown
+    CloseIdleDropdown
+    IdleDropdownMove { delta: i64 }
+    IdleDropdownConfirm
+    PickIdle { idle: Option<IdleDelay> }
+    ChooseFolder
+    UseDefaultFolder
+    OpenFolder
+    OpenSourceCode
+    SaveTimerFired
+    IdleTimerFired
+    CopiedTimerFired
+    NoticeTimerFired
+    MainWindowChanged { info: ui.WindowInfo }
+    SettingsWindowChanged { info: ui.WindowInfo }
+    MainCloseRequested
+    SettingsCloseRequested
+    RequestQuit
+    PollWatchers
+    PollHyprland
+    SyncIcons { win: WinId }
+}
+
+pub fn editor_focus_id() -> ui.Id {
+    ui.Id.root().child("app-root").child("main-row").child("editor-pane").child("note-editor")
+}
+
+pub fn filter_focus_id() -> ui.Id {
+    ui.Id.root().child("app-root").child("main-row").child("sidebar").child("filter-bar").child("note-filter")
+}
+
+/// Complete Brouyon application state shared across `WinId.Main` and `WinId.Settings`.
+pub struct Brouyon {
+    pub store: Store
+    pub config: Config
+    pub omarchy: bloodarchy.DesktopState
+    pub theme: bloodarchy.Theme
+    pub icons_main: bloodarchy.IconAtlas = bloodarchy.IconAtlas.empty()
+    pub icons_settings: bloodarchy.IconAtlas = bloodarchy.IconAtlas.empty()
+    pub icons_ready_main: bool = false
+    pub icons_ready_settings: bool = false
+    pub notes: Vec<Note> = []
+    pub trash: Vec<Note> = []
+    pub selection: Selection = .Blank
+    pub before_trash: Option<str> = .None
+    pub editor: EditorState = EditorState.new("Start typing…")
+    pub seen_version: u64 = 0u64
+    pub filter: ui.TextField = ui.TextField {}
+    pub filter_open: bool = false
+    pub cached_rows: Vec<RowEntry> = []
+    pub cached_terms: Vec<str> = []
+    pub sidebar_scroll_y: f32 = 0.0
+    pub sidebar_view_h: f32 = 600.0
+    pub save_state: SaveState = SaveState.new()
+    pub loaded: Option<Loaded> = .None
+    pub problem: Option<str> = .None
+    pub notice: Option<str> = .None
+    pub settings_problem: Option<str> = .None
+    pub copied: Option<CopyFormat> = .None
+    pub copy_menu_open: bool = false
+    pub copy_menu_cursor: u64 = 0u64
+    pub confirm: Option<Confirm> = .None
+    pub shortcuts_open: bool = false
+    pub settings: SettingsState = SettingsState.new()
+    pub main_info: ui.WindowInfo = ui.WindowInfo { w: 1060.0, h: 760.0, scale: 1.0, focused: false }
+    pub has_had_focus: bool = false
+    pub settings_info: ui.WindowInfo = ui.WindowInfo { w: 760.0, h: 560.0, scale: 1.0, focused: false }
+    pub now_ns: u64 = 0u64
+    pub now_dt: std.time.DateTime = std.time.at_offset(std.time.Timestamp { ns: 0i64 }, 0i64)
+    pub tz_offset_secs: i64 = 0i64
+    pub save_due_ns: Option<u64> = .None
+    pub idle_due_ns: Option<u64> = .None
+    pub copied_due_ns: Option<u64> = .None
+    pub notice_due_ns: Option<u64> = .None
+    pub enable_watchers: bool = false
+    pub want_focus_editor: bool = true
+    pub should_quit: bool = false
+    pub pending: Vec<AppEffect> = []
+}
+
+pub fn Brouyon.new(
+    move store: Store,
+    move config: Config,
+    move omarchy: bloodarchy.DesktopState,
+    move theme: bloodarchy.Theme,
+) -> Brouyon needs { std.sys.Fs, std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let tz_offset_secs = std.sys.Clock.zone_offset(wall) catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    let now_dt = std.time.at_offset(wall, tz_offset_secs)
+    let app = Brouyon {
+        store: move store
+        config: move config
+        omarchy: move omarchy
+        theme: move theme
+        now_dt
+        tz_offset_secs
+    }
+    app.editor.focused = true
+    app.seen_version = app.editor.text_version
+    app.reload_lists()
+    app.sync_sidebar_view_h()
+    app.schedule_idle()
+    app
+}
+
+pub fn Brouyon.rem_px(app: Brouyon) -> f32 {
+    app.config.rem_px(app.omarchy.desktop.text_scale)
+}
+
+pub fn Brouyon.ui_context(app: Brouyon) -> bloodarchy.Context {
+    bloodarchy.Context {
+        theme: app.theme.clone()
+        corners: app.omarchy.corners
+        icons: app.icons_main.clone()
+        rem: app.rem_px()
+        has_mono_faces: !app.omarchy.desktop.fonts.is_empty()
+    }
+}
+
+pub fn Brouyon.is_narrow(app: Brouyon) -> bool {
+    app.main_info.w < app.rem_px() * 45.0
+}
+
+pub fn Brouyon.dialog_is_open(app: Brouyon) -> bool {
+    app.confirm is .Some(_) || app.shortcuts_open || app.settings.open
+}
+
+pub fn Brouyon.terms(app: Brouyon) -> Vec<str> {
+    if !app.filter_open { return [] }
+    query_terms(app.filter.value)
+}
+
+pub fn Brouyon.rebuild_rows(mut app: Brouyon) {
+    app.cached_terms = if app.filter_open { query_terms(app.filter.value) } else { [] }
+    let out: Vec<RowEntry> = []
+    if app.selection.in_trash() {
+        let i = 0u64
+        while i < app.trash.len() {
+            if app.trash[i].matches(app.cached_terms.view_of()) {
+                out.push(.Trashed { idx: i })
+            }
+            i += 1u64
+        }
+    } else {
+        if app.selection == .Blank && app.cached_terms.is_empty() {
+            out.push(.Blank)
+        }
+        let i = 0u64
+        while i < app.notes.len() {
+            if app.notes[i].matches(app.cached_terms.view_of()) {
+                out.push(.Note { idx: i })
+            }
+            i += 1u64
+        }
+    }
+    app.cached_rows = move out
+    app.clamp_sidebar_scroll()
+}
+
+pub fn Brouyon.row_selection(app: Brouyon, entry: RowEntry) -> Selection {
+    match entry {
+        .Blank => .Blank
+        .Note { idx } => if idx < app.notes.len() { .Note { id: app.notes[idx].id.clone() } } else { .Blank }
+        .Trashed { idx } => if idx < app.trash.len() { .Trashed { id: app.trash[idx].id.clone() } } else { .Blank }
+    }
+}
+
+pub fn Brouyon.clamp_sidebar_scroll(mut app: Brouyon) {
+    let row_h = app.rem_px() * 3.25
+    let total_h = app.cached_rows.len().to_f32() * row_h
+    let max_y = if total_h > app.sidebar_view_h { total_h - app.sidebar_view_h } else { 0.0 }
+    if app.sidebar_scroll_y < 0.0 {
+        app.sidebar_scroll_y = 0.0
+    } else if app.sidebar_scroll_y > max_y {
+        app.sidebar_scroll_y = max_y
+    }
+}
+
+pub fn Brouyon.sync_sidebar_view_h(mut app: Brouyon) {
+    let rem = app.rem_px()
+    let bar_h = rem * BAR_HEIGHT_REM
+    let filter_h = if app.filter_open { rem * 2.65 + 1.0 } else { 0.0 }
+    let est = app.main_info.h - bar_h * 2.0 - 2.0 - filter_h
+    if est > rem * 3.25 {
+        app.sidebar_view_h = est
+    }
+    app.clamp_sidebar_scroll()
+}
+
+pub fn Brouyon.ensure_selected_row_visible(mut app: Brouyon) {
+    let .Some(idx) = app.selected_row() else { return }
+    let row_h = app.rem_px() * 3.25
+    let top = idx.to_f32() * row_h
+    let bottom = top + row_h
+    if top < app.sidebar_scroll_y {
+        app.sidebar_scroll_y = top
+    } else if bottom > app.sidebar_scroll_y + app.sidebar_view_h {
+        app.sidebar_scroll_y = bottom - app.sidebar_view_h
+    }
+    app.clamp_sidebar_scroll()
+}
+
+pub fn Brouyon.rows(app: Brouyon) -> Vec<Selection> {
+    let out: Vec<Selection> = []
+    for entry in app.cached_rows {
+        out.push(app.row_selection(entry))
+    }
+    out
+}
+
+pub fn Brouyon.selected_row(app: Brouyon) -> Option<u64> {
+    let i = 0u64
+    while i < app.cached_rows.len() {
+        let matched = match (app.cached_rows[i], app.selection) {
+            (.Blank, .Blank) => true
+            (.Note { idx }, .Note { id }) => idx < app.notes.len() && app.notes[idx].id == id
+            (.Trashed { idx }, .Trashed { id }) => idx < app.trash.len() && app.trash[idx].id == id
+            _ => false
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Brouyon.schedule_save(mut app: Brouyon) {
+    let base = if app.now_ns == 0u64 { 1u64 } else { app.now_ns }
+    app.save_due_ns = .Some(base.saturating_add(SAVE_DELAY_NS))
+}
+
+pub fn Brouyon.schedule_idle(mut app: Brouyon) {
+    if app.config.idle is .Some(delay) {
+        let base = if app.now_ns == 0u64 { 1u64 } else { app.now_ns }
+        app.idle_due_ns = .Some(base.saturating_add(delay.ns()))
+    } else {
+        app.idle_due_ns = .None
+    }
+}
+
+pub fn Brouyon.say(mut app: Brouyon, text: str) {
+    app.notice = .Some(text.clone())
+    let base = if app.now_ns == 0u64 { 1u64 } else { app.now_ns }
+    app.notice_due_ns = .Some(base.saturating_add(CHANGE_NOTICE_NS))
+}
+
+// --- Pure Elm update (`from {}`) called inside `Runner.next` -----------------
+
+pub fn Brouyon.on(mut app: Brouyon, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .EditorInput { ev } => {
+            app.copy_menu_open = false
+            let (_, act) = app.editor.handle_input(move ev)
+            match move act {
+                .None => {}
+                .Activity => {
+                    app.schedule_idle()
+                }
+                .Changed => {
+                    app.on_editor_text_changed()
+                }
+                .PressEnter { shift } => {
+                    if !app.editor.readonly {
+                        let _ = app.editor.insert_text("\n", false)
+                        if !shift && !app.editor.has_selection() {
+                            let cur = app.editor.cursor()
+                            if list_after_enter(app.editor.text, cur) is .Some(edit) {
+                                let next_cur = edit.moved(cur)
+                                let _ = app.editor.apply_replacement(edit.start, edit.end, edit.text, next_cur)
+                            }
+                        }
+                        app.on_editor_text_changed()
+                    }
+                }
+                .ToggleTask => {
+                    if !app.editor.readonly && !app.editor.has_selection() {
+                        let cur = app.editor.cursor()
+                        if list_toggle_task(app.editor.text, cur) is .Some(edit) {
+                            let next_cur = edit.moved(cur)
+                            let _ = app.editor.apply_replacement(edit.start, edit.end, edit.text, next_cur)
+                            app.on_editor_text_changed()
+                        }
+                    }
+                }
+                .CopyClipboard { text } => {
+                    app.schedule_idle()
+                    app.pending.push(.WriteClipboard { text: move text })
+                }
+                .CutClipboard { text } => {
+                    app.pending.push(.WriteClipboard { text: move text })
+                    app.on_editor_text_changed()
+                }
+                .RequestPaste => {
+                    app.schedule_idle()
+                    app.pending.push(.ReadClipboardForPaste)
+                }
+            }
+        }
+        .SidebarWheel { dy, view_h } => {
+            if view_h > 20.0 {
+                app.sidebar_view_h = view_h
+            }
+            app.sidebar_scroll_y = app.sidebar_scroll_y + dy
+            app.clamp_sidebar_scroll()
+            app.schedule_idle()
+        }
+        .FilterChange { change } => {
+            let _ = app.filter.apply_change(change)
+            app.sidebar_scroll_y = 0.0
+            app.rebuild_rows()
+            app.schedule_idle()
+        }
+        .FilterEnter => {
+            app.schedule_idle()
+            if app.cached_terms.is_empty() {
+                app.filter_open = false
+                app.rebuild_rows()
+                app.sync_sidebar_view_h()
+                cmds.focus(editor_focus_id())
+                app.editor.focused = true
+            } else if !app.cached_rows.is_empty() {
+                let first_target = app.row_selection(app.cached_rows[0u64])
+                app.pending.push(.FlushAndSelect { target: move first_target })
+                cmds.focus(editor_focus_id())
+            }
+        }
+        .SelectRow { target } => {
+            app.schedule_idle()
+            app.pending.push(.FlushAndSelect { target: move target })
+            cmds.focus(editor_focus_id())
+        }
+        .NewNote => {
+            app.schedule_idle()
+            app.pending.push(.FlushAndSelect { target: .Blank })
+            cmds.focus(editor_focus_id())
+        }
+        .OpenFilter => {
+            app.schedule_idle()
+            let empty_before = app.cached_terms.is_empty()
+            app.filter_open = true
+            if empty_before {
+                app.filter.set("")
+            }
+            app.filter.select_all()
+            app.sidebar_scroll_y = 0.0
+            app.rebuild_rows()
+            app.sync_sidebar_view_h()
+            app.editor.focused = false
+            cmds.focus(filter_focus_id())
+        }
+        .CloseFilter => {
+            app.schedule_idle()
+            app.filter_open = false
+            app.rebuild_rows()
+            app.sync_sidebar_view_h()
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .ShowNotes => {
+            app.schedule_idle()
+            if !app.selection.in_trash() {
+                app.editor.focused = true
+                cmds.focus(editor_focus_id())
+                return
+            }
+            let target: Selection = .Blank
+            if app.before_trash is .Some(prev_id) {
+                for n in app.notes {
+                    if n.id == prev_id {
+                        target = .Note { id: prev_id.clone() }
+                        break
+                    }
+                }
+            }
+            app.before_trash = .None
+            app.pending.push(.FlushAndSelect { target: move target })
+            cmds.focus(editor_focus_id())
+        }
+        .ShowTrash => {
+            app.schedule_idle()
+            if !app.selection.in_trash() {
+                app.pending.push(.FlushAndShowTrash)
+                cmds.focus(editor_focus_id())
+            }
+        }
+        .ToggleTrash => {
+            app.schedule_idle()
+            if app.selection.in_trash() {
+                app.on(.ShowNotes, mut cmds)
+            } else {
+                app.pending.push(.FlushAndShowTrash)
+                cmds.focus(editor_focus_id())
+            }
+        }
+        .StepNote { down } => {
+            app.schedule_idle()
+            app.pending.push(.FlushAndStep { down })
+            cmds.focus(editor_focus_id())
+        }
+        .CopyNote { format } => {
+            app.schedule_idle()
+            app.copy_menu_open = false
+            let txt = app.editor.text
+            if !txt.trim().is_empty() {
+                let payload = match format {
+                    .Markdown => txt.clone()
+                    .Text => plain_text(txt)
+                }
+                app.pending.push(.WriteClipboard { text: move payload })
+                if format != app.config.copy_as {
+                    app.config.copy_as = format
+                    app.pending.push(.SetCopyAs { format })
+                }
+                app.copied = .Some(format)
+                let base = if app.now_ns == 0u64 { 1u64 } else { app.now_ns }
+                app.copied_due_ns = .Some(base.saturating_add(COPIED_NOTICE_NS))
+            }
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .ToggleCopyMenu => {
+            app.schedule_idle()
+            app.copy_menu_open = !app.copy_menu_open
+            if app.copy_menu_open {
+                app.copy_menu_cursor = if app.config.copy_as == .Text { 1u64 } else { 0u64 }
+            } else {
+                app.editor.focused = true
+                cmds.focus(editor_focus_id())
+            }
+        }
+        .CloseCopyMenu => {
+            app.copy_menu_open = false
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .CopyMenuMove { delta } => {
+            let next = if delta < 0i64 {
+                if app.copy_menu_cursor == 0u64 { 1u64 } else { 0u64 }
+            } else {
+                (app.copy_menu_cursor + 1u64) % 2u64
+            }
+            app.copy_menu_cursor = next
+        }
+        .CopyMenuConfirm => {
+            let idx = if app.copy_menu_cursor < 2u64 { app.copy_menu_cursor } else { 0u64 }
+            let fmt = ALL_COPY_FORMATS[idx]
+            app.on(.CopyNote { format: fmt }, mut cmds)
+        }
+        .MoveToTrash => {
+            app.schedule_idle()
+            app.pending.push(.FlushAndTrash)
+            cmds.focus(editor_focus_id())
+        }
+        .Restore { id } => {
+            app.schedule_idle()
+            app.pending.push(.FlushAndRestore { id: move id })
+            cmds.focus(editor_focus_id())
+        }
+        .AskDeleteForever { id } => {
+            app.schedule_idle()
+            app.copy_menu_open = false
+            app.confirm = .Some(.DeleteForever { id: move id, shown: app.editor.text.clone() })
+        }
+        .AskEmptyTrash => {
+            app.schedule_idle()
+            app.copy_menu_open = false
+            app.confirm = .Some(.EmptyTrash)
+        }
+        .AnswerConfirm { confirmed } => {
+            app.schedule_idle()
+            let cur = std.mem.replace(mut app.confirm, .None)
+            if confirmed {
+                if move cur is .Some(c) {
+                    app.pending.push(.FlushAndConfirm { confirm: move c })
+                }
+            }
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .ToggleShortcuts => {
+            app.schedule_idle()
+            app.shortcuts_open = !app.shortcuts_open
+            if app.shortcuts_open {
+                app.copy_menu_open = false
+            } else {
+                app.editor.focused = true
+                cmds.focus(editor_focus_id())
+            }
+        }
+        .CloseShortcuts => {
+            app.shortcuts_open = false
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .GoBack => {
+            app.schedule_idle()
+            if app.copy_menu_open {
+                app.copy_menu_open = false
+                app.editor.focused = true
+                cmds.focus(editor_focus_id())
+            } else if app.filter_open {
+                app.filter_open = false
+                app.rebuild_rows()
+                app.sync_sidebar_view_h()
+                app.editor.focused = true
+                cmds.focus(editor_focus_id())
+            } else if app.selection.in_trash() {
+                app.on(.ShowNotes, mut cmds)
+            }
+        }
+        .OpenSettings => {
+            app.schedule_idle()
+            app.copy_menu_open = false
+            app.shortcuts_open = false
+            app.settings.open = true
+            app.settings.idle_dropdown_open = false
+            app.editor.focused = false
+        }
+        .CloseSettings => {
+            app.schedule_idle()
+            app.settings.open = false
+            app.settings.idle_dropdown_open = false
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .SelectSettingsSection { section } => {
+            app.settings.section = section
+            app.settings.idle_dropdown_open = false
+        }
+        .SetTheme { mode } => {
+            if mode != app.config.theme {
+                app.config.theme = mode
+                app.pending.push(.SetTheme { mode })
+            }
+        }
+        .SetTextPercent { percent } => {
+            app.config.text_percent = percent
+            app.pending.push(.SetTextPercent { percent })
+        }
+        .IncreaseTextSize => {
+            let next = app.config.text_percent.larger()
+            app.config.text_percent = next
+            app.pending.push(.SetTextPercent { percent: next })
+        }
+        .DecreaseTextSize => {
+            let next = app.config.text_percent.smaller()
+            app.config.text_percent = next
+            app.pending.push(.SetTextPercent { percent: next })
+        }
+        .ResetTextSize => {
+            let next = bloodarchy.TextPercent.default_val()
+            app.config.text_percent = next
+            app.pending.push(.SetTextPercent { percent: next })
+        }
+        .ToggleIdleDropdown => {
+            app.settings.idle_dropdown_open = !app.settings.idle_dropdown_open
+            if app.settings.idle_dropdown_open {
+                let opts = idle_options(app.config.idle)
+                app.settings.idle_cursor = idle_index_of(opts, app.config.idle)
+            }
+        }
+        .CloseIdleDropdown => {
+            app.settings.idle_dropdown_open = false
+        }
+        .IdleDropdownMove { delta } => {
+            let opts = idle_options(app.config.idle)
+            let n = opts.len()
+            if n > 0u64 {
+                if delta < 0i64 {
+                    app.settings.idle_cursor = if app.settings.idle_cursor == 0u64 { n - 1u64 } else { app.settings.idle_cursor - 1u64 }
+                } else {
+                    app.settings.idle_cursor = (app.settings.idle_cursor + 1u64) % n
+                }
+            }
+        }
+        .IdleDropdownConfirm => {
+            let opts = idle_options(app.config.idle)
+            if app.settings.idle_cursor < opts.len() {
+                let picked = opts[app.settings.idle_cursor]
+                app.on(.PickIdle { idle: picked }, mut cmds)
+            }
+        }
+        .PickIdle { idle } => {
+            app.settings.idle_dropdown_open = false
+            if idle != app.config.idle {
+                app.config.idle = idle
+                app.schedule_idle()
+                app.pending.push(.SetIdle { idle })
+            }
+        }
+        .ChooseFolder => {
+            app.pending.push(.ChooseFolder)
+        }
+        .UseDefaultFolder => {
+            app.pending.push(.FlushAndSetNotesDir { dir: .None })
+        }
+        .OpenFolder => {
+            app.pending.push(.OpenSystem { target: app.config.notes_dir.path.clone() })
+        }
+        .OpenSourceCode => {
+            app.pending.push(.OpenSystem { target: REPO_URL })
+        }
+        .SaveTimerFired => {
+            app.save_due_ns = .None
+            app.pending.push(.Flush)
+        }
+        .IdleTimerFired => {
+            app.idle_due_ns = .None
+            if app.dialog_is_open() {
+                app.schedule_idle()
+                return
+            }
+            let is_clean = app.save_state.is_kept()
+            if app.selection == .Blank && is_clean {
+                if app.filter_open {
+                    app.filter_open = false
+                    app.rebuild_rows()
+                    app.sync_sidebar_view_h()
+                    app.editor.focused = true
+                    cmds.focus(editor_focus_id())
+                }
+                return
+            }
+            app.pending.push(.FlushAndSelect { target: .Blank })
+            cmds.focus(editor_focus_id())
+        }
+        .CopiedTimerFired => {
+            app.copied_due_ns = .None
+            app.copied = .None
+        }
+        .NoticeTimerFired => {
+            app.notice_due_ns = .None
+            app.notice = .None
+        }
+        .MainWindowChanged { info } => {
+            let was_focused = app.main_info.focused
+            app.main_info = info
+            let rem = app.rem_px()
+            let sidebar_w = if app.is_narrow() { rem * 11.25 } else { rem * 20.0 }
+            let ed_w = info.w - sidebar_w - 1.0
+            let ed_h = info.h - rem * BAR_HEIGHT_REM - 1.0
+            app.editor.set_paddings(rem * 1.5, rem * 1.25, rem * 1.5, rem * 1.25)
+            app.editor.sync_metrics(ed_w, ed_h, rem * 0.875, rem * 1.4, app.editor.last_char_w)
+            app.sync_sidebar_view_h()
+            if info.focused && !was_focused && app.has_had_focus {
+                app.pending.push(.SyncWithDisk)
+            } else if !info.focused && was_focused {
+                app.pending.push(.Flush)
+            }
+            if info.focused {
+                app.has_had_focus = true
+            }
+        }
+        .SettingsWindowChanged { info } => {
+            app.settings_info = info
+        }
+        .MainCloseRequested => {
+            app.pending.push(.CloseMain)
+        }
+        .SettingsCloseRequested => {
+            app.schedule_idle()
+            app.settings.open = false
+            app.settings.idle_dropdown_open = false
+            app.editor.focused = true
+            cmds.focus(editor_focus_id())
+        }
+        .RequestQuit => {
+            app.pending.push(.QuitApp)
+        }
+        .PollWatchers => {
+            app.pending.push(.PollWatchers)
+        }
+        .PollHyprland => {
+            app.pending.push(.PollHyprland)
+        }
+        .SyncIcons { win } => {
+            app.pending.push(.SyncIcons { win })
+            if win == .Main && app.want_focus_editor {
+                app.want_focus_editor = false
+                app.editor.focused = true
+                cmds.focus(editor_focus_id())
+            }
+        }
+    }
+}
+
+priv fn Brouyon.on_editor_text_changed(mut app: Brouyon) {
+    if app.editor.text_version == app.seen_version { return }
+    app.seen_version = app.editor.text_version
+    app.save_state.changed()
+    app.schedule_idle()
+    app.schedule_save()
+}
+
+// --- Effectful store/config operations (run outside `Runner.next` or in tests)
+
+pub fn Brouyon.reload_lists(mut app: Brouyon) needs { std.sys.Fs } {
+    try {
+        let notes = app.store.list()?
+        let trash = app.store.list_trash()?
+        app.notes = move notes
+        app.trash = move trash
+        app.rebuild_rows()
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            app.problem = .Some("Couldn't read notes: ${bloodarchy.io_kind_label(kind)}")
+        }
+    }
+}
+
+pub fn Brouyon.flush(mut app: Brouyon) -> Option<Kept> needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    app.save_due_ns = .None
+    if app.save_state.kept() is .Some(kept) {
+        return .Some(move kept)
+    }
+    let text = app.editor.text.clone()
+    let empty = text.trim().is_empty()
+    let loaded_text = match app.loaded {
+        .Some(l) => l.text.clone()
+        .None => ""
+    }
+    let res: Result<Flushed, std.sys.IoKind> = try {
+        let f: Flushed = match app.selection {
+            .Note { id } => {
+                if loaded_text == text {
+                    Flushed.Nothing
+                } else if empty {
+                    match app.store.remove_unchanged(id, loaded_text)? {
+                        .Gone => Flushed.Removed
+                        .Changed => Flushed.KeptTheirs
+                    }
+                } else {
+                    match app.store.save(id, loaded_text, text)? {
+                        .Written => Flushed.Wrote { id: id.clone() }
+                        .Changed => {
+                            let new_id = app.store.create(text)?
+                            Flushed.KeptBoth { id: move new_id }
+                        }
+                    }
+                }
+            }
+            .Blank => {
+                if !empty {
+                    let new_id = app.store.create(text)?
+                    Flushed.Wrote { id: move new_id }
+                } else {
+                    Flushed.Nothing
+                }
+            }
+            .Trashed { .. } => Flushed.Nothing
+        }
+        Result.Ok(move f)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(kind)
+    }
+
+    match move res {
+        .Ok(flushed) => {
+            let kept = app.save_state.saved()
+            app.problem = .None
+            app.record_save(move flushed, text)
+            .Some(move kept)
+        }
+        .Err(kind) => {
+            app.save_state.refused()
+            app.problem = .Some("Couldn't save: ${bloodarchy.io_kind_label(kind)}")
+            .None
+        }
+    }
+}
+
+priv fn Brouyon.record_save(mut app: Brouyon, move flushed: Flushed, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    let id = ""
+    let kept_both = false
+    match move flushed {
+        .Nothing => return
+        .Removed => {
+            if app.selection is .Note { id: cur_id } {
+                remove_note_by_id(mut app.notes, cur_id)
+            }
+            app.selection = .Blank
+            app.loaded = .None
+            app.rebuild_rows()
+            return
+        }
+        .KeptTheirs => {
+            app.reload_lists()
+            app.say("Changed elsewhere, so it wasn't removed.")
+            app.selection = .Blank
+            app.loaded = .None
+            app.rebuild_rows()
+            return
+        }
+        .Wrote { id: wid } => {
+            id = move wid
+            kept_both = false
+        }
+        .KeptBoth { id: wid } => {
+            id = move wid
+            kept_both = true
+        }
+    }
+    if app.selection == .Blank {
+        app.filter_open = false
+    }
+    let modified = try {
+        app.store.modified(id)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Clock.wall()
+    }
+    if kept_both {
+        app.reload_lists()
+        app.say("Changed elsewhere. Your version is a new note.")
+    } else if !app.notes.is_empty() && app.notes[0u64].id == id {
+        app.notes[0u64] = Note.new(id.clone(), text.clone(), modified)
+    } else {
+        remove_note_by_id(mut app.notes, id)
+        let fresh_list: Vec<Note> = [Note.new(id.clone(), text.clone(), modified)]
+        for n in app.notes {
+            fresh_list.push(n.clone())
+        }
+        app.notes = move fresh_list
+    }
+    app.selection = .Note { id: id.clone() }
+    app.loaded = .Some(Loaded { text: text.clone(), modified })
+    app.rebuild_rows()
+}
+
+pub fn Brouyon.select_now(mut app: Brouyon, move target: Selection) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let .Some(kept) = app.flush() else {
+        if target == .Blank {
+            app.schedule_idle()
+        }
+        return
+    }
+    if target == app.selection && !(target is .Blank) {
+        kept.consume()
+        app.editor.focused = true
+        return
+    }
+    app.open_with_kept(move target, move kept)
+}
+
+pub fn Brouyon.open_with_kept(mut app: Brouyon, move target: Selection, move k: Kept) needs { std.sys.Fs, std.sys.Clock } {
+    k.consume()
+    let read_res: Result<str, str> = match target {
+        .Blank => .Ok("")
+        .Note { id } => try {
+            .Ok(app.store.read(id)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(bloodarchy.io_kind_label(kind))
+            std.Malformed { .. } => .Err("invalid UTF-8")
+        }
+        .Trashed { id } => try {
+            .Ok(app.store.read_trashed(id)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(bloodarchy.io_kind_label(kind))
+            std.Malformed { .. } => .Err("invalid UTF-8")
+        }
+    }
+    let text = match move read_res {
+        .Ok(s) => move s
+        .Err(err) => {
+            app.problem = .Some("Couldn't open note: ${err}")
+            app.reload_lists()
+            return
+        }
+    }
+    app.problem = .None
+    let readonly = target.in_trash()
+    if !readonly {
+        app.before_trash = .None
+    }
+    if target == .Blank || readonly != app.selection.in_trash() {
+        app.filter_open = false
+    }
+    app.loaded = match target {
+        .Note { id } => {
+            let modified = try {
+                app.store.modified(id)?
+            } catch {
+                std.sys.IoError { .. } => std.sys.Clock.wall()
+            }
+            .Some(Loaded { text: text.clone(), modified })
+        }
+        _ => .None
+    }
+    app.selection = move target
+    app.copied = .None
+    app.copied_due_ns = .None
+    app.copy_menu_open = false
+    app.editor.set_readonly(readonly)
+    app.editor.set_value(text, true)
+    app.seen_version = app.editor.text_version
+    app.editor.focused = true
+    app.rebuild_rows()
+    app.sync_sidebar_view_h()
+    app.ensure_selected_row_visible()
+    app.schedule_idle()
+}
+
+pub fn Brouyon.sync_with_disk(mut app: Brouyon) needs { std.sys.Fs, std.sys.Clock } {
+    app.reload_lists()
+    app.refresh_open_note()
+}
+
+pub fn Brouyon.refresh_open_note(mut app: Brouyon) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(kept) = app.save_state.kept() else { return }
+    match app.selection.clone() {
+        .Note { id } => {
+            let res: Result<str, Option<std.sys.IoKind>> = try {
+                .Ok(app.store.read(id)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(.Some(kind))
+                std.Malformed { .. } => .Err(.None)
+            }
+            match move res {
+                .Ok(text) => {
+                    let changed = match app.loaded {
+                        .Some(l) => l.text != text
+                        .None => true
+                    }
+                    if changed {
+                        app.show_in_place(text, move kept)
+                    } else {
+                        kept.consume()
+                    }
+                    let modified = try {
+                        app.store.modified(id)?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Clock.wall()
+                    }
+                    app.loaded = .Some(Loaded { text: text.clone(), modified })
+                }
+                .Err(.Some(.NotFound)) => {
+                    app.selection = .Blank
+                    app.loaded = .None
+                    app.show_in_place("", move kept)
+                    app.rebuild_rows()
+                }
+                .Err(_) => {
+                    kept.consume()
+                }
+            }
+        }
+        .Trashed { id } => {
+            if !app.dialog_is_open() {
+                let exists = false
+                for n in app.trash {
+                    if n.id == id {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    app.show_next_trashed(move kept)
+                    return
+                }
+            }
+            kept.consume()
+        }
+        .Blank => {
+            kept.consume()
+        }
+    }
+}
+
+priv fn Brouyon.show_in_place(mut app: Brouyon, text: str, move k: Kept) {
+    k.consume()
+    app.editor.reload_value(text)
+    app.seen_version = app.editor.text_version
+    app.copied = .None
+    app.copied_due_ns = .None
+    app.copy_menu_open = false
+}
+
+priv fn Brouyon.show_next_trashed(mut app: Brouyon, move k: Kept) needs { std.sys.Fs, std.sys.Clock } {
+    if app.cached_rows.is_empty() {
+        app.filter_open = false
+        app.rebuild_rows()
+    }
+    if !app.cached_rows.is_empty() {
+        let first_sel = app.row_selection(app.cached_rows[0u64])
+        app.open_with_kept(move first_sel, move k)
+    } else {
+        k.consume()
+        let target: Selection = .Blank
+        if app.before_trash is .Some(prev_id) {
+            for n in app.notes {
+                if n.id == prev_id {
+                    target = .Note { id: prev_id.clone() }
+                    break
+                }
+            }
+        }
+        app.before_trash = .None
+        if app.save_state.kept() is .Some(k2) {
+            app.open_with_kept(move target, move k2)
+        }
+    }
+}
+
+pub fn Brouyon.may_leave(mut app: Brouyon) -> Option<MayLeave> needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let warned = app.save_state.warned()
+    let kept = app.flush()
+    if move kept is .Some(k) {
+        if move warned is .Some(w) { w.consume() }
+        return .Some(k.may_leave())
+    }
+    if move warned is .Some(w) {
+        return .Some(w.may_leave_anyway())
+    }
+    .None
+}
+
+pub fn Brouyon.step_now(mut app: Brouyon, down: bool) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let .Some(kept) = app.flush() else { return }
+    kept.consume()
+    let rs = app.rows()
+    let sel_idx = app.selected_row()
+    let target_idx: Option<u64> = match (sel_idx, down) {
+        (.Some(r), true) => .Some(r + 1u64)
+        (.None, true) => .Some(0u64)
+        (.Some(0u64), false) => {
+            if !app.selection.in_trash() {
+                app.select_now(.Blank)
+            }
+            return
+        }
+        (.Some(r), false) => .Some(r - 1u64)
+        (.None, false) => .None
+    }
+    if target_idx is .Some(ti) && ti < rs.len() {
+        app.select_now(rs[ti].clone())
+    }
+}
+
+pub fn Brouyon.move_to_trash_now(mut app: Brouyon) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let before = app.selection.clone()
+    let .Some(kept) = app.flush() else { return }
+    let .Note { id } = app.selection.clone() else {
+        kept.consume()
+        return
+    }
+    if before is .Note { .. } && before != app.selection {
+        kept.consume()
+        return
+    }
+    let res: Result<str, std.sys.IoKind> = try {
+        .Ok(app.store.trash(id)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    match move res {
+        .Ok(_) => {
+            app.reload_lists()
+            app.open_with_kept(.Blank, move kept)
+        }
+        .Err(kind) => {
+            kept.consume()
+            app.problem = .Some("Couldn't move to Trash: ${bloodarchy.io_kind_label(kind)}")
+        }
+    }
+}
+
+pub fn Brouyon.show_trash_now(mut app: Brouyon) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    if app.selection.in_trash() { return }
+    let .Some(kept) = app.flush() else { return }
+    app.reload_lists()
+    if app.trash.is_empty() {
+        kept.consume()
+        return
+    }
+    app.before_trash = match app.selection {
+        .Note { id } => .Some(id.clone())
+        _ => .None
+    }
+    let first_id = app.trash[0u64].id.clone()
+    app.open_with_kept(.Trashed { id: move first_id }, move kept)
+}
+
+pub fn Brouyon.restore_now(mut app: Brouyon, id: str) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let .Some(kept) = app.flush() else { return }
+    let res: Result<str, std.sys.IoKind> = try {
+        .Ok(app.store.restore(id)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    match move res {
+        .Ok(restored) => {
+            app.reload_lists()
+            app.open_with_kept(.Note { id: move restored }, move kept)
+        }
+        .Err(kind) => {
+            kept.consume()
+            app.problem = .Some("Couldn't restore: ${bloodarchy.io_kind_label(kind)}")
+        }
+    }
+}
+
+pub fn Brouyon.confirm_now(mut app: Brouyon, move confirm: Confirm) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let .Some(kept) = app.flush() else { return }
+    let res: Result<Removed, std.sys.IoKind> = try {
+        match confirm {
+            .DeleteForever { id, shown } => .Ok(app.store.purge(id, shown)?)
+            .EmptyTrash => {
+                app.store.empty_trash()?
+                .Ok(.Gone)
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    app.reload_lists()
+    match move res {
+        .Ok(.Gone) => app.show_next_trashed(move kept)
+        .Ok(.Changed) => {
+            let cur_sel = app.selection.clone()
+            app.open_with_kept(move cur_sel, move kept)
+            app.say("Changed elsewhere, so it wasn't deleted.")
+        }
+        .Err(kind) => {
+            kept.consume()
+            app.problem = .Some("Couldn't delete: ${bloodarchy.io_kind_label(kind)}")
+        }
+    }
+}
+
+pub fn Brouyon.set_notes_dir_now(mut app: Brouyon, move dir: Option<NotesDir>) -> bool needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let target = match dir {
+        .Some(d) => d.clone()
+        .None => app.config.default_notes_dir.clone()
+    }
+    if target == app.config.notes_dir {
+        return false
+    }
+    let .Some(kept) = app.flush() else {
+        app.settings_problem = .Some("The open note couldn't be saved, so the folder didn't change.")
+        return false
+    }
+    let new_store: Result<Store, std.sys.IoKind> = try {
+        .Ok(Store.open(target.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    match move new_store {
+        .Ok(st) => {
+            app.store = move st
+            app.confirm = .None
+            let saved_err: Option<str> = try {
+                app.config.set_notes_dir(dir)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some("Couldn't save settings: ${bloodarchy.io_kind_label(kind)}")
+            }
+            app.settings_problem = move saved_err
+            app.reload_lists()
+            app.open_with_kept(.Blank, move kept)
+            true
+        }
+        .Err(kind) => {
+            kept.consume()
+            app.settings_problem = .Some("Couldn't use ${target.path}: ${bloodarchy.io_kind_label(kind)}")
+            false
+        }
+    }
+}
+
+/// Executes store and config effects (everything except OS window/clipboard/dialog/watcher handles).
+/// Returns any remaining host-level effects (`WriteClipboard`, `ReadClipboardForPaste`,
+/// `OpenSystem`, `ChooseFolder`, `PollWatchers`, `PollHyprland`, `SyncIcons`) plus whether
+/// the notes folder changed (so `main.blood` can re-arm its notes `FolderWatcher`).
+pub fn Brouyon.drain_core_effects(mut app: Brouyon) -> (Vec<AppEffect>, bool, bool) needs { std.sys.Fs, std.sys.Clock, StoreGap } {
+    let batch = std.mem.replace(mut app.pending, [])
+    let host_effects: Vec<AppEffect> = []
+    let notes_dir_changed = false
+    let mutated = false
+
+    for eff in move batch {
+        match move eff {
+            .Flush => {
+                mutated = true
+                if app.flush() is .Some(k) {
+                    k.consume()
+                    app.refresh_open_note()
+                }
+            }
+            .FlushAndSelect { target } => {
+                mutated = true
+                app.select_now(move target)
+            }
+            .FlushAndTrash => {
+                mutated = true
+                app.move_to_trash_now()
+            }
+            .FlushAndRestore { id } => {
+                mutated = true
+                app.restore_now(id)
+            }
+            .FlushAndShowTrash => {
+                mutated = true
+                app.show_trash_now()
+            }
+            .FlushAndStep { down } => {
+                mutated = true
+                app.step_now(down)
+            }
+            .FlushAndConfirm { confirm } => {
+                mutated = true
+                app.confirm_now(move confirm)
+            }
+            .FlushAndSetNotesDir { dir } => {
+                mutated = true
+                if app.set_notes_dir_now(move dir) {
+                    notes_dir_changed = true
+                }
+            }
+            .SyncWithDisk => {
+                mutated = true
+                app.sync_with_disk()
+            }
+            .SetTheme { mode } => {
+                mutated = true
+                let err: Option<str> = try {
+                    app.config.set_theme(mode)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some("Couldn't save settings: ${bloodarchy.io_kind_label(kind)}")
+                }
+                app.settings_problem = move err
+                app.theme = theme_for_mode_with(mode, app.omarchy.theme)
+                app.icons_ready_main = false
+                app.icons_ready_settings = false
+                host_effects.push(.SyncIcons { win: .Main })
+                if app.settings.open {
+                    host_effects.push(.SyncIcons { win: .Settings })
+                }
+            }
+            .SetCopyAs { format } => {
+                mutated = true
+                let err: Option<str> = try {
+                    app.config.set_copy_as(format)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some("Couldn't save settings: ${bloodarchy.io_kind_label(kind)}")
+                }
+                app.settings_problem = move err
+            }
+            .SetTextPercent { percent } => {
+                mutated = true
+                let err: Option<str> = try {
+                    app.config.set_text_percent(percent)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some("Couldn't save settings: ${bloodarchy.io_kind_label(kind)}")
+                }
+                app.settings_problem = move err
+                app.icons_ready_main = false
+                app.icons_ready_settings = false
+                host_effects.push(.SyncIcons { win: .Main })
+                if app.settings.open {
+                    host_effects.push(.SyncIcons { win: .Settings })
+                }
+            }
+            .SetIdle { idle } => {
+                mutated = true
+                let err: Option<str> = try {
+                    app.config.set_idle(idle)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some("Couldn't save settings: ${bloodarchy.io_kind_label(kind)}")
+                }
+                app.settings_problem = move err
+            }
+            .CloseMain => {
+                mutated = true
+                if app.may_leave() is .Some(leave) {
+                    leave.consume()
+                    app.settings.open = false
+                    app.should_quit = true
+                }
+            }
+            .QuitApp => {
+                mutated = true
+                if app.may_leave() is .Some(leave) {
+                    leave.consume()
+                    app.settings.open = false
+                    app.should_quit = true
+                }
+            }
+            other => {
+                host_effects.push(move other)
+            }
+        }
+    }
+    (move host_effects, notes_dir_changed, mutated)
+}
+
+priv fn remove_note_by_id(mut list: Vec<Note>, id: str) {
+    let kept: Vec<Note> = []
+    for n in list {
+        if n.id != id {
+            kept.push(n.clone())
+        }
+    }
+    list = move kept
+}
+
+// --- Declarative `Shell` declaration (`from {}`) -----------------------------
+
+pub fn declare_shell(app: Brouyon, mut sh: ui.app.Shell<WinId, Msg>) {
+    let ui_theme = app.theme.ui_token_theme()
+
+    if !app.should_quit {
+        sh.window_with(
+            .Main,
+            "Brouyon",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 1060.0, h: 760.0 }
+                    min: .Some(ui.app.Size { w: 480.0, h: 320.0 })
+                    close: .Ask
+                }
+                theme: ui_theme
+                capacity: 512u64
+            },
+        )
+        sh.on_close(.MainCloseRequested)
+        sh.on_change { info => Msg.MainWindowChanged { info } }
+    }
+
+    sh.on_quit(.RequestQuit)
+
+    // One-shot monotonic timers
+    if !app.icons_ready_main && !app.should_quit {
+        sh.at("sync-icons-main", 1u64, .SyncIcons { win: .Main })
+    }
+    if app.save_due_ns is .Some(due) {
+        sh.at("save-debounce", due, .SaveTimerFired)
+    }
+    if app.idle_due_ns is .Some(due) {
+        sh.at("idle-blank", due, .IdleTimerFired)
+    }
+    if app.copied_due_ns is .Some(due) {
+        sh.at("copied-clear", due, .CopiedTimerFired)
+    }
+    if app.notice_due_ns is .Some(due) {
+        sh.at("notice-clear", due, .NoticeTimerFired)
+    }
+    // Note: FolderWatcher, OmarchySnapshot, and Hyprland socket are polled directly in
+    // `main.blood` when `Runner.next` wakes on `idle_wait_ms`, avoiding `Shell.every` / `Shell.fd`
+    // forced redraws (0 Wayland commits & ~0% CPU while idle).
+}
+
+// --- Top-level window draw dispatch (`from {}`) ------------------------------
+
+pub fn draw_window(win: WinId, app: Brouyon, mut v: ui.View<Msg>) {
+    match win {
+        .Main => draw_main(app, mut v)
+        .Settings => draw_settings(app, mut v)
+    }
+}
+
+// --- Main window draw (`WinId.Main`) -----------------------------------------
+
+pub fn draw_main(app: Brouyon, mut v: ui.View<Msg>) {
+    let ctx = app.ui_context()
+    let t = ctx.theme
+    let rem = ctx.rem
+    let narrow = app.is_narrow()
+    let sidebar_w = if narrow { rem * 11.25 } else { rem * 20.0 }
+    let bar_h = rem * BAR_HEIGHT_REM
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.background)
+        ..ui.Style.plain()
+    })
+
+    v.stack("app-root", ui.Box {
+        style: root_st
+        w: .Fill
+        h: .Fill
+        ..ui.Box.fill()
+    }) { mut v =>
+        // Global / main window shortcuts (automatically blocked when a modal overlay is open).
+        v.key(ui.KeyIn.Char { ch: 'q' }, mod_ctrl(), .RequestQuit)
+        v.key(ui.KeyIn.Char { ch: 'w' }, mod_ctrl(), .MainCloseRequested)
+        if !(app.confirm is .Some(_)) {
+            v.key(ui.KeyIn.F { n: 1u8 }, mod_none(), .ToggleShortcuts)
+            v.key(ui.KeyIn.Char { ch: '/' }, mod_ctrl(), .ToggleShortcuts)
+        }
+        if !app.dialog_is_open() {
+            v.key(ui.KeyIn.Char { ch: 'n' }, mod_ctrl(), .NewNote)
+            v.key(ui.KeyIn.Char { ch: 'f' }, mod_ctrl(), .OpenFilter)
+            v.key(ui.KeyIn.Up, mod_alt(), .StepNote { down: false })
+            v.key(ui.KeyIn.Down, mod_alt(), .StepNote { down: true })
+            v.key(ui.KeyIn.Char { ch: 'c' }, mod_ctrl_shift(), .CopyNote { format: app.config.copy_as })
+            v.key(ui.KeyIn.Char { ch: 'C' }, mod_ctrl_shift(), .CopyNote { format: app.config.copy_as })
+            v.key(ui.KeyIn.Backspace, mod_ctrl_shift(), .MoveToTrash)
+            v.key(ui.KeyIn.Char { ch: 't' }, mod_ctrl_shift(), .ToggleTrash)
+            v.key(ui.KeyIn.Char { ch: 'T' }, mod_ctrl_shift(), .ToggleTrash)
+            v.key(ui.KeyIn.Escape, mod_none(), .GoBack)
+            v.key(ui.KeyIn.Char { ch: ',' }, mod_ctrl(), .OpenSettings)
+            v.key(ui.KeyIn.Char { ch: '=' }, mod_ctrl(), .IncreaseTextSize)
+            v.key(ui.KeyIn.Char { ch: '+' }, mod_ctrl(), .IncreaseTextSize)
+            v.key(ui.KeyIn.Char { ch: '+' }, mod_ctrl_shift(), .IncreaseTextSize)
+            v.key(ui.KeyIn.Char { ch: '-' }, mod_ctrl(), .DecreaseTextSize)
+            v.key(ui.KeyIn.Char { ch: '0' }, mod_ctrl(), .ResetTextSize)
+        }
+
+        // Main two-column layout: sidebar + divider + editor pane
+        v.row("main-row", ui.Box {
+            w: .Fill
+            h: .Fill
+            ..ui.Box.fill()
+        }) { mut v =>
+            draw_sidebar(app, mut v, ctx, narrow, sidebar_w, bar_h)
+            bloodarchy.vdivider(mut v, "sidebar-divider", ctx)
+            draw_editor_pane(app, mut v, ctx, narrow, sidebar_w, bar_h)
+        }
+
+        // Copy format popover overlay (above Copy split button)
+        let copying = match app.selection {
+            .Blank => false
+            .Note { .. } => true
+            .Trashed { .. } => !narrow
+        }
+        if app.copy_menu_open && copying && !app.dialog_is_open() {
+            let items: Vec<bloodarchy.MenuItem> = [
+                bloodarchy.MenuItem {
+                    label: CopyFormat.Markdown.label()
+                    checked: app.config.copy_as == .Markdown
+                }
+                bloodarchy.MenuItem {
+                    label: CopyFormat.Text.label()
+                    checked: app.config.copy_as == .Text
+                }
+            ]
+            bloodarchy.popover(
+                mut v,
+                "copy-popover",
+                bloodarchy.PopoverOptions {
+                    align: .Start
+                    justify: .End
+                    inset: ui.Insets {
+                        left: sidebar_w + 1.0 + rem * 0.8125
+                        top: 0.0
+                        right: 0.0
+                        bottom: bar_h + rem * 0.25
+                    }
+                },
+                .CloseCopyMenu,
+                { mut v =>
+                    v.key(ui.KeyIn.Up, mod_none(), .CopyMenuMove { delta: -1i64 })
+                    v.key(ui.KeyIn.Char { ch: 'k' }, mod_none(), .CopyMenuMove { delta: -1i64 })
+                    v.key(ui.KeyIn.Down, mod_none(), .CopyMenuMove { delta: 1i64 })
+                    v.key(ui.KeyIn.Char { ch: 'j' }, mod_none(), .CopyMenuMove { delta: 1i64 })
+                    v.key(ui.KeyIn.Enter, mod_none(), .CopyMenuConfirm)
+                    v.key(ui.KeyIn.Space, mod_none(), .CopyMenuConfirm)
+                    bloodarchy.menu_panel(
+                        mut v,
+                        "copy-popover-panel",
+                        items.view_of(),
+                        app.copy_menu_cursor,
+                        rem * 11.5,
+                        ctx,
+                        { idx =>
+                            let fmt = if idx == 0u64 { CopyFormat.Markdown } else { CopyFormat.Text }
+                            Msg.CopyNote { format: fmt }
+                        },
+                    )
+                },
+            )
+        }
+
+        // Confirmation AlertDialog (Delete forever / Empty Trash)
+        if app.confirm is .Some(c) {
+            draw_confirm_dialog(c, mut v, ctx)
+        }
+
+        // Keyboard Shortcuts ModalDialog
+        if app.shortcuts_open {
+            draw_shortcuts_dialog(mut v, ctx)
+        }
+
+        // Floating Settings Modal Overlay (in-window to avoid multi-VkInstance teardown bug on NVIDIA Wayland)
+        if app.settings.open {
+            draw_settings(app, mut v)
+        }
+    }
+}
+
+priv fn draw_sidebar(
+    app: Brouyon,
+    mut v: ui.View<Msg>,
+    ctx: bloodarchy.Context,
+    narrow: bool,
+    sidebar_w: f32,
+    bar_h: f32,
+) {
+    let t = ctx.theme
+    let rem = ctx.rem
+    let in_trash = app.selection.in_trash()
+
+    v.col("sidebar", ui.Box {
+        w: .Fixed { pt: sidebar_w }
+        h: .Fill
+        ..ui.Box.fill()
+    }) { mut v =>
+        // Top header: NOTES / TRASH tabs + Find + New note
+        v.row("sidebar-header", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: bar_h }
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets { left: rem * 0.25, top: 0.0, right: rem * 0.125, bottom: 0.0 }
+            ..ui.Box.hug()
+        }) { mut v =>
+            v.row("note-tabs", ui.Box {
+                w: .Hug
+                h: .Fill
+                align: .Center
+                ..ui.Box.hug()
+            }) { mut v =>
+                bloodarchy.panel_tab(
+                    mut v, "notes-tab", "NOTES",
+                    bloodarchy.TabOptions { count: app.notes.len(), selected: !in_trash, enabled: true },
+                    ctx, .ShowNotes,
+                )
+                let trash_enabled = in_trash || !app.trash.is_empty()
+                bloodarchy.panel_tab(
+                    mut v, "trash-tab", "TRASH",
+                    bloodarchy.TabOptions { count: app.trash.len(), selected: in_trash, enabled: trash_enabled },
+                    ctx, .ShowTrash,
+                )
+            }
+            v.row("header-actions", ui.Box {
+                w: .Hug
+                h: .Hug
+                align: .Center
+                gap: rem * 0.125
+                ..ui.Box.hug()
+            }) { mut v =>
+                if !narrow {
+                    bloodarchy.button(
+                        mut v, "find-note", "",
+                        bloodarchy.ButtonOptions {
+                            variant: .Secondary
+                            icon: .Some(.Search)
+                            pad_x: rem * 0.375
+                            pad_y: rem * 0.375
+                            ..bloodarchy.ButtonOptions {}
+                        },
+                        ctx, .Some(.OpenFilter),
+                    )
+                }
+                bloodarchy.button(
+                    mut v, "new-note", "",
+                    bloodarchy.ButtonOptions {
+                        variant: .Secondary
+                        icon: .Some(.Plus)
+                        pad_x: rem * 0.375
+                        pad_y: rem * 0.375
+                        ..bloodarchy.ButtonOptions {}
+                    },
+                    ctx, .Some(.NewNote),
+                )
+            }
+        }
+        bloodarchy.hdivider(mut v, "sidebar-header-div", ctx)
+
+        // Collapsible Find bar
+        if app.filter_open {
+            let field_st = v.style(ui.Style {
+                bg: .Some(t.background)
+                border_w: 1.0
+                border: .Some(t.focus_border())
+                radius: ctx.corners.md
+                color: .Some(t.foreground)
+                font: ctx.body_font()
+                pad: ui.Insets.xy(rem * 0.5, rem * 0.3)
+                ..ui.Style.plain()
+            })
+            v.row("filter-bar", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                gap: rem * 0.375
+                pad: ui.Insets.all(rem * 0.375)
+                ..ui.Box.hug()
+            }) { mut v =>
+                bloodarchy.icon(mut v, "filter-icon", .Search, .Secondary, rem * 0.875, ctx)
+                v.text_field(
+                    "note-filter",
+                    "Find",
+                    app.filter,
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: rem * 1.9 }
+                        font: .Some(ctx.body_font())
+                        style: field_st
+                    },
+                    { move ch => Msg.FilterChange { change: move ch } },
+                )
+                v.on_key(ui.KeyIn.Enter, mod_none(), .FilterEnter)
+                v.on_key(ui.KeyIn.Escape, mod_none(), .CloseFilter)
+            }
+            bloodarchy.hdivider(mut v, "filter-div", ctx)
+        }
+
+        // Virtualized scrollable note list (only visible rows + overscan are declared)
+        let filtering = !app.cached_terms.is_empty()
+        let count = app.cached_rows.len()
+        let row_h = rem * 3.25
+        let empty_st = ctx.secondary_style(mut v)
+
+        if count == 0u64 && filtering {
+            v.col("nothing-found", ui.Box {
+                w: .Fill
+                h: .Fill
+                pad: ui.Insets.xy(rem * 0.75, rem)
+                ..ui.Box.fill()
+            }) { mut v =>
+                v.text("nothing-found-label", "Nothing found", empty_st)
+            }
+        } else {
+            // Hoist all 5 row styles out of the loop to avoid repeated style-table inserts.
+            let row_normal_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(t.hover_fill())
+                pressed_bg: .Some(t.pressed_fill())
+                clip_children: true
+                ..ui.Style.plain()
+            })
+            let row_selected_st = v.style(ui.Style {
+                bg: .Some(t.hover_fill())
+                hover_bg: .Some(t.hover_fill())
+                pressed_bg: .Some(t.pressed_fill())
+                clip_children: true
+                ..ui.Style.plain()
+            })
+            let title_normal_st = ctx.body_style(mut v)
+            let title_selected_st = v.style(ui.Style {
+                color: .Some(t.accent)
+                font: ctx.font(0.75, true)
+                ..ui.Style.plain()
+            })
+            let detail_st = v.style(ui.Style {
+                color: .Some(t.secondary)
+                font: ctx.font(0.6875, false)
+                ..ui.Style.plain()
+            })
+            let max_title = if narrow { 14u64 } else { 24u64 }
+            let max_prev = if narrow { 18u64 } else { 32u64 }
+            let filter_h = if app.filter_open { rem * 2.65 + 1.0 } else { 0.0 }
+            let est_h = app.main_info.h - bar_h * 2.0 - 2.0 - filter_h
+            let view_h = if app.sidebar_view_h > 20.0 {
+                app.sidebar_view_h
+            } else if est_h > row_h {
+                est_h
+            } else {
+                row_h * 8.0
+            }
+            let at = compute_sidebar_list_at(count, row_h, view_h, app.sidebar_scroll_y)
+
+            v.stack("note-list-wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                ..ui.Box.fill()
+            }) { mut v =>
+                v.list("note-list", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    ..ui.Box.fill()
+                }, at) { mut v =>
+                    for idx in at.first..at.end {
+                        draw_note_row(
+                            app,
+                            mut v,
+                            idx,
+                            app.cached_rows[idx],
+                            rem,
+                            row_h,
+                            max_title,
+                            max_prev,
+                            row_normal_st,
+                            row_selected_st,
+                            title_normal_st,
+                            title_selected_st,
+                            detail_st,
+                        )
+                    }
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => ui.Reply.Send(Msg.SidebarWheel { dy, view_h: e.rect.h })
+                    _ => ui.Reply.Pass
+                }
+            }
+        }
+
+        // Bottom footer: Settings gear + Empty Trash (when in Trash tab)
+        bloodarchy.hdivider(mut v, "sidebar-footer-div", ctx)
+        v.row("sidebar-footer", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: bar_h }
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets { left: rem * 0.25, top: 0.0, right: rem * 0.5, bottom: 0.0 }
+            ..ui.Box.hug()
+        }) { mut v =>
+            bloodarchy.button(
+                mut v, "settings", "",
+                bloodarchy.ButtonOptions {
+                    variant: .Secondary
+                    icon: .Some(.Settings)
+                    h: .Fixed { pt: rem * 1.875 }
+                    pad_x: rem * 0.375
+                    ..bloodarchy.ButtonOptions {}
+                },
+                ctx, .Some(.OpenSettings),
+            )
+            if in_trash {
+                bloodarchy.button(
+                    mut v, "empty-trash", "Empty Trash",
+                    bloodarchy.ButtonOptions {
+                        variant: .Outline
+                        h: .Fixed { pt: rem * 1.875 }
+                        ..bloodarchy.ButtonOptions {}
+                    },
+                    ctx, .Some(.AskEmptyTrash),
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_note_row(
+    app: Brouyon,
+    mut v: ui.View<Msg>,
+    idx: u64,
+    entry: RowEntry,
+    rem: f32,
+    row_h: f32,
+    max_title: u64,
+    max_prev: u64,
+    row_normal_st: ui.StyleId,
+    row_selected_st: ui.StyleId,
+    title_normal_st: ui.StyleId,
+    title_selected_st: ui.StyleId,
+    detail_st: ui.StyleId,
+) {
+    let (sel, selected, title, date_str, preview) = match entry {
+        .Blank => (
+            Selection.Blank,
+            app.selection == .Blank,
+            "New note",
+            "",
+            "",
+        )
+        .Note { idx: ni } => {
+            if ni < app.notes.len() {
+                let note = app.notes[ni]
+                let is_sel = match app.selection {
+                    .Note { id } => id == note.id
+                    _ => false
+                }
+                let dt = std.time.at_offset(note.modified, app.tz_offset_secs)
+                let dstr = format_relative_date(dt, app.now_dt)
+                let (tt, pv) = if note.title.is_empty() {
+                    ("Untitled", "")
+                } else {
+                    let prev = if app.cached_terms.is_empty() {
+                        note.preview.clone()
+                    } else {
+                        match note.found_line(app.cached_terms.view_of()) {
+                            .Some(fl) => move fl
+                            .None => note.preview.clone()
+                        }
+                    }
+                    (note.title.clone(), move prev)
+                }
+                (Selection.Note { id: note.id.clone() }, is_sel, move tt, move dstr, move pv)
+            } else {
+                (Selection.Blank, false, "New note", "", "")
+            }
+        }
+        .Trashed { idx: ti } => {
+            if ti < app.trash.len() {
+                let note = app.trash[ti]
+                let is_sel = match app.selection {
+                    .Trashed { id } => id == note.id
+                    _ => false
+                }
+                let dt = std.time.at_offset(note.modified, app.tz_offset_secs)
+                let dstr = format_relative_date(dt, app.now_dt)
+                let (tt, pv) = if note.title.is_empty() {
+                    ("Untitled", "")
+                } else {
+                    let prev = if app.cached_terms.is_empty() {
+                        note.preview.clone()
+                    } else {
+                        match note.found_line(app.cached_terms.view_of()) {
+                            .Some(fl) => move fl
+                            .None => note.preview.clone()
+                        }
+                    }
+                    (note.title.clone(), move prev)
+                }
+                (Selection.Trashed { id: note.id.clone() }, is_sel, move tt, move dstr, move pv)
+            } else {
+                (Selection.Blank, false, "New note", "", "")
+            }
+        }
+    }
+
+    let row_st = if selected { row_selected_st } else { row_normal_st }
+    let title_st = if selected { title_selected_st } else { title_normal_st }
+
+    let shown_title = truncate_chars(title, max_title)
+    let shown_preview = truncate_chars(preview, max_prev)
+
+    v.col_at("note-row", idx, ui.Box {
+        style: row_st
+        w: .Fill
+        h: .Fixed { pt: row_h }
+        justify: .Center
+        gap: rem * 0.125
+        pad: ui.Insets.xy(rem * 0.75, 0.0)
+        ..ui.Box.hug()
+    }) { mut v =>
+        v.on_click(.SelectRow { target: move sel })
+        v.row("top", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Baseline
+            justify: .SpaceBetween
+            gap: rem * 0.5
+            ..ui.Box.hug()
+        }) { mut v =>
+            v.text("title", shown_title, title_st)
+            if !date_str.is_empty() {
+                v.text("date", date_str, detail_st)
+            }
+        }
+        if !shown_preview.is_empty() {
+            v.text("preview", shown_preview, detail_st)
+        }
+    }
+}
+
+priv fn draw_editor_pane(
+    app: Brouyon,
+    mut v: ui.View<Msg>,
+    ctx: bloodarchy.Context,
+    narrow: bool,
+    sidebar_w: f32,
+    bar_h: f32,
+) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(ctx.theme.background)
+        ..ui.Style.plain()
+    })
+    let est_w = app.main_info.w - sidebar_w - 1.0
+    let est_h = app.main_info.h - bar_h - 1.0
+
+    v.col("editor-pane", ui.Box {
+        style: pane_st
+        w: .Fill
+        h: .Fill
+        ..ui.Box.fill()
+    }) { mut v =>
+        // Custom Markdown editor filling all remaining height above status strip
+        draw_editor(
+            mut v,
+            app.editor,
+            ctx.theme,
+            ctx.corners,
+            ctx.rem,
+            ctx.has_mono_faces,
+            est_w,
+            est_h,
+        )
+        let ed_dragging = app.editor.is_selecting || (app.editor.drag_scrollbar is .Some(_))
+        v.on_input { move e =>
+            match e.kind {
+                .Key { key, .. } => {
+                    if editor_claims_key(key, e.mods) {
+                        ui.Reply.Send(Msg.EditorInput { ev: move e })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Move => {
+                    if ed_dragging {
+                        ui.Reply.Send(Msg.EditorInput { ev: move e })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Up { button } => {
+                    if ed_dragging && (button is .Left) {
+                        ui.Reply.Send(Msg.EditorInput { ev: move e })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Down { button, .. } => {
+                    if button is .Left {
+                        ui.Reply.Send(Msg.EditorInput { ev: move e })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Wheel { .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur | .Cancel => {
+                    ui.Reply.Send(Msg.EditorInput { ev: move e })
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+
+        // Bottom status strip
+        bloodarchy.hdivider(mut v, "status-div", ctx)
+        draw_status_strip(app, mut v, ctx, narrow, bar_h)
+    }
+}
+
+priv fn draw_status_strip(
+    app: Brouyon,
+    mut v: ui.View<Msg>,
+    ctx: bloodarchy.Context,
+    narrow: bool,
+    bar_h: f32,
+) {
+    let t = ctx.theme
+    let rem = ctx.rem
+    let copying = match app.selection {
+        .Blank => false
+        .Note { .. } => true
+        .Trashed { .. } => !narrow
+    }
+    let noted = !(app.selection is .Blank)
+    let btn_h = rem * 1.875
+
+    let sec_st = v.style(ui.Style {
+        color: .Some(t.secondary)
+        font: ctx.font(0.6875, false)
+        ..ui.Style.plain()
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(t.danger)
+        font: ctx.font(0.6875, false)
+        ..ui.Style.plain()
+    })
+
+    let active_problem: Option<str> = match app.problem {
+        .Some(p) => .Some(p.clone())
+        .None => match app.settings_problem {
+            .Some(sp) => .Some(sp.clone())
+            .None => .None
+        }
+    }
+
+    let (status_text, is_error) = if active_problem is .Some(prob) {
+        (move prob, true)
+    } else if app.notice is .Some(n) {
+        (n.clone(), false)
+    } else if app.copied is .Some(fmt) {
+        ("Copied as ${fmt.label()}", false)
+    } else {
+        match app.selection {
+            .Note { .. } => match app.loaded {
+                .Some(l) => {
+                    let dt = std.time.at_offset(l.modified, app.tz_offset_secs)
+                    ("Saved · ${format_relative_date(dt, app.now_dt)}", false)
+                }
+                .None => ("", false)
+            }
+            .Trashed { .. } => ("In the Trash", false)
+            .Blank => ("", false)
+        }
+    }
+
+    let left_pad = if copying { rem * 0.8125 } else { rem * 1.5 }
+    v.row("status-strip", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: bar_h }
+        align: .Center
+        justify: .SpaceBetween
+        gap: rem * 0.75
+        pad: ui.Insets { left: left_pad, top: 0.0, right: rem * 0.25, bottom: 0.0 }
+        ..ui.Box.hug()
+    }) { mut v =>
+        // Left cluster: Copy split button + status message
+        v.row("status-left", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            gap: rem * 0.75
+            ..ui.Box.hug()
+        }) { mut v =>
+            if copying {
+                v.row("copy-group", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    ..ui.Box.hug()
+                }) { mut v =>
+                    let copy_icon = if app.copied is .Some(_) { bloodarchy.IconName.Check } else { bloodarchy.IconName.Copy }
+                    bloodarchy.button(
+                        mut v, "copy-note", "Copy",
+                        bloodarchy.ButtonOptions {
+                            variant: .Secondary
+                            icon: .Some(copy_icon)
+                            h: .Fixed { pt: btn_h }
+                            ..bloodarchy.ButtonOptions {}
+                        },
+                        ctx, .Some(.CopyNote { format: app.config.copy_as }),
+                    )
+                    bloodarchy.button(
+                        mut v, "copy-as", "",
+                        bloodarchy.ButtonOptions {
+                            variant: .Secondary
+                            icon: .Some(.ChevronUp)
+                            selected: app.copy_menu_open
+                            bg_override: if app.copy_menu_open { .Some(t.pressed_fill()) } else { .None }
+                            h: .Fixed { pt: btn_h }
+                            pad_x: rem * 0.1875
+                            ..bloodarchy.ButtonOptions {}
+                        },
+                        ctx, .Some(.ToggleCopyMenu),
+                    )
+                }
+            }
+            if !status_text.is_empty() {
+                v.text("status-text", status_text, if is_error { err_st } else { sec_st })
+            }
+        }
+
+        // Right cluster: word count + contextual actions
+        v.row("status-right", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            gap: rem * 0.5
+            pad: ui.Insets { left: 0.0, top: 0.0, right: if noted { 0.0 } else { rem * 0.625 }, bottom: 0.0 }
+            ..ui.Box.hug()
+        }) { mut v =>
+            let wc = app.editor.word_count
+            if !narrow && (noted || wc > 0u64) {
+                let wlabel = if wc == 1u64 { "1 word" } else { "${wc} words" }
+                v.text("word-count", wlabel, sec_st)
+            }
+            match app.selection {
+                .Note { .. } => {
+                    bloodarchy.button(
+                        mut v, "move-to-trash", "",
+                        bloodarchy.ButtonOptions {
+                            variant: .Secondary
+                            icon: .Some(.Trash)
+                            h: .Fixed { pt: btn_h }
+                            pad_x: rem * 0.375
+                            ..bloodarchy.ButtonOptions {}
+                        },
+                        ctx, .Some(.MoveToTrash),
+                    )
+                }
+                .Trashed { id } => {
+                    bloodarchy.button(
+                        mut v, "restore", "Restore",
+                        bloodarchy.ButtonOptions {
+                            variant: .Secondary
+                            h: .Fixed { pt: btn_h }
+                            ..bloodarchy.ButtonOptions {}
+                        },
+                        ctx, .Some(.Restore { id: id.clone() }),
+                    )
+                    bloodarchy.button(
+                        mut v, "delete-forever", "Delete forever",
+                        bloodarchy.ButtonOptions {
+                            variant: .Danger
+                            h: .Fixed { pt: btn_h }
+                            ..bloodarchy.ButtonOptions {}
+                        },
+                        ctx, .Some(.AskDeleteForever { id: id.clone() }),
+                    )
+                }
+                .Blank => {}
+            }
+        }
+    }
+}
+
+priv fn draw_confirm_dialog(
+    confirm: Confirm,
+    mut v: ui.View<Msg>,
+    ctx: bloodarchy.Context,
+) {
+    let t = ctx.theme
+    let rem = ctx.rem
+    let (title, desc, label) = match confirm {
+        .DeleteForever { .. } => (
+            "Delete this note forever?",
+            "This removes its file from the Trash and can't be undone.",
+            "Delete forever",
+        )
+        .EmptyTrash => (
+            "Empty the Trash?",
+            "This removes every file in the Trash and can't be undone.",
+            "Empty Trash",
+        )
+    }
+    let title_st = v.style(ui.Style {
+        color: .Some(t.foreground)
+        font: ctx.font(1.0, true)
+        ..ui.Style.plain()
+    })
+    let desc_st = ctx.secondary_style(mut v)
+
+    bloodarchy.modal_dialog(
+        mut v,
+        "confirm-dialog",
+        bloodarchy.DialogOptions { alert: true, width: rem * 26.25 },
+        ctx,
+        .AnswerConfirm { confirmed: false },
+        .Some(.AnswerConfirm { confirmed: true }),
+        { mut v =>
+            v.text_box("confirm-title", title, .Fill, .Hug, title_st)
+            v.text_box("confirm-desc", desc, .Fill, .Hug, desc_st)
+            v.row("confirm-actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                justify: .End
+                gap: rem * 0.5
+                ..ui.Box.hug()
+            }) { mut v =>
+                bloodarchy.dialog_button(
+                    mut v, "cancel", "Cancel", .Secondary,
+                    ctx, .AnswerConfirm { confirmed: false },
+                )
+                bloodarchy.dialog_button(
+                    mut v, "confirm", label, .Danger,
+                    ctx, .AnswerConfirm { confirmed: true },
+                )
+            }
+        },
+    )
+}
+
+priv fn draw_shortcuts_dialog(
+    mut v: ui.View<Msg>,
+    ctx: bloodarchy.Context,
+) {
+    let t = ctx.theme
+    let rem = ctx.rem
+    let title_st = v.style(ui.Style {
+        color: .Some(t.foreground)
+        font: ctx.font(1.0, true)
+        ..ui.Style.plain()
+    })
+    let key_st = v.style(ui.Style {
+        color: .Some(t.bright)
+        font: ctx.body_font()
+        ..ui.Style.plain()
+    })
+    let act_st = ctx.secondary_style(mut v)
+    let vh = v.vp().h
+    let max_list_h = if vh > rem * 10.0 { vh - rem * 7.0 } else { rem * 14.0 }
+
+    bloodarchy.modal_dialog(
+        mut v,
+        "shortcuts-dialog",
+        bloodarchy.DialogOptions { alert: false, width: rem * 36.0 },
+        ctx,
+        .CloseShortcuts,
+        .None,
+        { mut v =>
+            v.text_box("shortcuts-title", "Keyboard shortcuts", .Fill, .Hug, title_st)
+            v.scroll("shortcut-rows", ui.Box {
+                w: .Fill
+                h: .Hug
+                max_h: max_list_h
+                gap: rem * 0.375
+                ..ui.Box.hug()
+            }) { mut v =>
+                for i in 0u64..13u64 {
+                    let pair = ALL_SHORTCUTS[i]
+                    v.row_at("shortcut-row", i, ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: rem
+                        ..ui.Box.hug()
+                    }) { mut v =>
+                        v.text_box("keys", pair.0, .Fixed { pt: rem * 15.0 }, .Hug, key_st)
+                        v.text_box("action", pair.1, .Fill, .Hug, act_st)
+                    }
+                }
+            }
+        },
+    )
+}
+
+// --- Pure helpers for `draw` (`from {}`) -------------------------------------
+
+priv fn compute_sidebar_list_at(count: u64, row_h: f32, view_h: f32, scroll_y: f32) -> ui.ListAt {
+    if count == 0u64 || row_h <= 1.0 {
+        return ui.ListAt.none()
+    }
+    let total_h = count.to_f32() * row_h
+    let max_y = if total_h > view_h { total_h - view_h } else { 0.0 }
+    let sy = if scroll_y < 0.0 { 0.0 } else if scroll_y > max_y { max_y } else { scroll_y }
+    let raw_anchor = if sy <= 0.0 { 0u64 } else { (sy / row_h).to_u64() }
+    let anchor = if raw_anchor >= count { count - 1u64 } else { raw_anchor }
+    let within = sy - anchor.to_f32() * row_h
+    let overscan = 2u64
+    let first = if anchor > overscan { anchor - overscan } else { 0u64 }
+    let vis_rows = if view_h > 0.0 { (view_h / row_h).to_u64() + 2u64 } else { 16u64 }
+    let raw_end = anchor + vis_rows + overscan
+    let end = if raw_end > count { count } else { raw_end }
+    ui.ListAt {
+        first
+        end
+        anchor
+        top: -within
+        sticky: .None
+        count
+    }
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let i = 0u64
+    let count = 0u64
+    let n = s.len()
+    while i < n && count < max_chars {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        count += 1u64
+    }
+    if i >= n { return s.clone() }
+    let out = s[0u64..i].clone()
+    out.push("…")
+    out
+}

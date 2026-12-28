@@ -1,0 +1,46 @@
+#!/bin/sh
+# Fetches unmodified upstream anomalyco/blood v0.0.19 pkg/{abi,ui,verify}
+# into pkg/ (needed until anomalyco/blood#229 is fixed on Linux) and fetches
+# the v0.0.19-compatible Bloodarchy commit into pkg/bloodarchy/ (or syncs
+# BLOODARCHY_DIR when explicitly set).
+set -eu
+
+cd "$(dirname "$0")/.."
+BLOOD_TAG="v0.0.19"
+BLOODARCHY_REV="4adcd7dc3ac9fc5e8f36e01f5db341248d051de4"
+
+tmp=""
+cleanup() { [ -n "$tmp" ] && rm -rf "$tmp"; }
+trap cleanup EXIT
+
+if [ -d pkg/ui ]; then
+    echo "pkg/ui already present."
+else
+    tmp=$(mktemp -d)
+    git clone --depth 1 --filter=blob:none --sparse --branch "$BLOOD_TAG" https://github.com/anomalyco/blood.git "$tmp/blood"
+    git -C "$tmp/blood" sparse-checkout set pkg/abi pkg/ui pkg/verify
+    mkdir -p pkg
+    cp -a "$tmp/blood/pkg/abi" "$tmp/blood/pkg/ui" "$tmp/blood/pkg/verify" pkg/
+    echo "Fetched $BLOOD_TAG pkg/{abi,ui,verify} into pkg/."
+fi
+
+if [ -n "${BLOODARCHY_DIR:-}" ]; then
+    ./bin/sync-bloodarchy
+    echo "Synced Bloodarchy from BLOODARCHY_DIR into pkg/bloodarchy/."
+elif [ -f pkg/bloodarchy/package.blood ]; then
+    echo "pkg/bloodarchy already present."
+else
+    [ -n "$tmp" ] || tmp=$(mktemp -d)
+    if [ -d "../bloodarchy/.git" ] && git -C "../bloodarchy" cat-file -e "${BLOODARCHY_REV}^{commit}" 2>/dev/null; then
+        mkdir -p pkg/bloodarchy
+        git -C "../bloodarchy" archive "$BLOODARCHY_REV" package.blood src | tar -x -C pkg/bloodarchy
+    else
+        git init -q "$tmp/bloodarchy"
+        git -C "$tmp/bloodarchy" remote add origin https://github.com/314r/bloodarchy.git
+        git -C "$tmp/bloodarchy" fetch --depth 1 origin "$BLOODARCHY_REV"
+        git -C "$tmp/bloodarchy" checkout -q FETCH_HEAD
+        mkdir -p pkg/bloodarchy
+        cp -a "$tmp/bloodarchy/package.blood" "$tmp/bloodarchy/src" pkg/bloodarchy/
+    fi
+    echo "Fetched Bloodarchy ($BLOODARCHY_REV) into pkg/bloodarchy/."
+fi

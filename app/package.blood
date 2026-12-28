@@ -1,0 +1,20 @@
+Package {
+    name: "brouyon"
+    version: "0.3.0"
+    src: "src"
+    entry: "brouyon.main"
+    deps: [
+        Dep { name: "bloodarchy", source: .Path { path: "../pkg/bloodarchy" }, allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify" }
+    ]
+    ffi: Ffi {}
+}

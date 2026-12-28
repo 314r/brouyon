@@ -1,0 +1,446 @@
+namespace brouyon
+
+pub const IDLE_MINUTES: [f64; 8] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0]
+
+const THEME_HELP: str = "Omarchy follows the current desktop theme and its changes. Light and Dark only set the colours: window transparency, the corners, the font and the text size still follow the desktop."
+
+const TEXT_SIZE_HELP: str = "Scales the desktop's text size throughout Brouyon. In the main window, Ctrl+Plus, Ctrl+Minus and Ctrl+0 do the same."
+
+const FOLDER_HELP: str = "Each note is a Markdown file in this folder, named after the moment it was begun, and the trash is its .trash folder. Notes already written stay where they are when you choose another folder."
+
+const IDLE_HELP: str = "When nothing is typed or clicked for this long, Brouyon saves the note and puts a blank one in its place, as when it opens."
+
+const ABOUT_THANKS: str = "Blood and pkg/ui by Anomaly for the language and GPU interface, wgpu-native for Vulkan rendering, Bloodarchy and Omarchy for the desktop theme and controls (inspired by gpui-omarchy by Jason Lee), Flexoki by Steph Ango and Tokyo Night by Enkia for the Light and Dark colours, Blood pkg/md for the Markdown, and Lucide for the icons."
+
+@derive(Copy, Eq, Show)
+pub enum SettingsSection {
+    Appearance
+    Notes
+    About
+}
+
+pub const ALL_SETTINGS_SECTIONS: [SettingsSection; 3] = [.Appearance, .Notes, .About]
+
+pub fn SettingsSection.title(s: SettingsSection) -> str {
+    match s {
+        .Appearance => "Appearance"
+        .Notes => "Notes"
+        .About => "About"
+    }
+}
+
+pub fn SettingsSection.icon(s: SettingsSection) -> bloodarchy.IconName {
+    match s {
+        .Appearance => .Palette
+        .Notes => .FileText
+        .About => .Info
+    }
+}
+
+pub struct SettingsState {
+    pub open: bool = false
+    pub section: SettingsSection = .Appearance
+    pub idle_dropdown_open: bool = false
+    pub idle_cursor: u64 = 0u64
+}
+
+pub fn SettingsState.new() -> SettingsState {
+    SettingsState {}
+}
+
+/// Returns the preset idle options sorted ascending, inserting `current` if it is a custom value.
+pub fn idle_options(current: Option<IdleDelay>) -> Vec<Option<IdleDelay>> {
+    let opts: Vec<Option<IdleDelay>> = []
+    let has_current = false
+    for m in IDLE_MINUTES {
+        let opt = IdleDelay.from_minutes(m)
+        if opt == current {
+            has_current = true
+        }
+        opts.push(opt)
+    }
+    if !has_current {
+        let cur_secs = match current {
+            .None => 0u64
+            .Some(d) => d.secs
+        }
+        let inserted: Vec<Option<IdleDelay>> = []
+        let placed = false
+        for item in opts {
+            let item_secs = match item {
+                .None => 0u64
+                .Some(d) => d.secs
+            }
+            if !placed && cur_secs < item_secs {
+                inserted.push(current)
+                placed = true
+            }
+            inserted.push(item)
+        }
+        if !placed {
+            inserted.push(current)
+        }
+        return inserted
+    }
+    opts
+}
+
+pub fn idle_label(idle: Option<IdleDelay>) -> str {
+    match idle {
+        .None => "Never"
+        .Some(d) => {
+            if d.secs == 60u64 {
+                "After 1 minute"
+            } else if d.secs == 3600u64 {
+                "After 1 hour"
+            } else if d.secs % 60u64 == 0u64 {
+                "After ${d.secs / 60u64} minutes"
+            } else {
+                "After ${d.secs} seconds"
+            }
+        }
+    }
+}
+
+pub fn idle_index_of(opts: Vec<Option<IdleDelay>>, target: Option<IdleDelay>) -> u64 {
+    for i in 0u64..opts.len() {
+        if opts[i] == target {
+            return i
+        }
+    }
+    0u64
+}
+
+/// Draws the in-window floating Settings modal inside `WinId.Main`.
+/// Rendered as an overlay inside the primary window to avoid creating and tearing down a
+/// second Vulkan/Wayland `WGPUInstance` (which triggers an NVIDIA Wayland WSI crash in
+/// `libnvidia-glcore` on `vkAcquireNextImageKHR` after `vkDestroyInstance`).
+pub fn draw_settings(app: Brouyon, mut v: ui.View<Msg>) {
+    let ctx = app.ui_context()
+    let t = ctx.theme
+    let corners = ctx.corners
+    let rem = ctx.rem
+    let bar_h = rem * BAR_HEIGHT_REM
+
+    let vp = v.vp()
+    let want_w = if rem * 30.0 > 760.0 { rem * 30.0 } else { 760.0 }
+    let max_w = if vp.w > rem * 4.0 { vp.w - rem * 3.0 } else { want_w }
+    let card_w = if want_w < max_w { want_w } else { max_w }
+    let want_h = 560.0
+    let max_h = if vp.h > rem * 4.0 { vp.h - rem * 3.0 } else { want_h }
+    let card_h = if want_h < max_h { want_h } else { max_h }
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.6 })
+        overlay: true
+        blocks_input: true
+        ..ui.Style.plain()
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.background)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: corners.md
+        clip_children: true
+        ..ui.Style.plain()
+    })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(t.normal_fill())
+        ..ui.Style.plain()
+    })
+    let content_st = v.style(ui.Style {
+        bg: .Some(t.background)
+        ..ui.Style.plain()
+    })
+    let heading_st = ctx.heading_style(mut v)
+    let section_title_st = ctx.bold_style(mut v)
+    let problem_st = v.style(ui.Style {
+        color: .Some(t.danger)
+        font: ctx.body_font()
+        ..ui.Style.plain()
+    })
+
+    v.stack("settings-overlay", ui.Box {
+        style: backdrop_st
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        ..ui.Box.fill()
+    }) { mut v =>
+        // Click outside the card to close Settings.
+        v.col("settings-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            ..ui.Box.fill()
+        }) { mut v =>
+            v.on_click(.CloseSettings)
+        }
+
+        // Modal-scoped keyboard shortcuts (beats base window shortcuts).
+        if app.settings.idle_dropdown_open {
+            v.key(ui.KeyIn.Escape, mod_none(), .CloseIdleDropdown)
+            v.key(ui.KeyIn.Up, mod_none(), .IdleDropdownMove { delta: -1i64 })
+            v.key(ui.KeyIn.Char { ch: 'k' }, mod_none(), .IdleDropdownMove { delta: -1i64 })
+            v.key(ui.KeyIn.Down, mod_none(), .IdleDropdownMove { delta: 1i64 })
+            v.key(ui.KeyIn.Char { ch: 'j' }, mod_none(), .IdleDropdownMove { delta: 1i64 })
+            v.key(ui.KeyIn.Enter, mod_none(), .IdleDropdownConfirm)
+            v.key(ui.KeyIn.Space, mod_none(), .IdleDropdownConfirm)
+        } else {
+            v.key(ui.KeyIn.Escape, mod_none(), .CloseSettings)
+        }
+        v.key(ui.KeyIn.Char { ch: 'w' }, mod_ctrl(), .CloseSettings)
+        v.key(ui.KeyIn.Char { ch: ',' }, mod_ctrl(), .CloseSettings)
+        v.key(ui.KeyIn.Char { ch: 'q' }, mod_ctrl(), .RequestQuit)
+
+        v.col("settings-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            ..ui.Box.fill()
+        }) { mut v =>
+            v.row("settings-root", ui.Box {
+                style: card_st
+                w: .Fixed { pt: card_w }
+                h: .Fixed { pt: card_h }
+                ..ui.Box.hug()
+            }) { mut v =>
+                // Left navigation sidebar (13 rem)
+                v.col("settings-sidebar", ui.Box {
+                    style: sidebar_st
+                    w: .Fixed { pt: rem * 13.0 }
+                    h: .Fill
+                    ..ui.Box.fill()
+                }) { mut v =>
+                    v.row("settings-sidebar-header", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: bar_h }
+                        align: .Center
+                        pad: ui.Insets.xy(rem * 0.75, 0.0)
+                        ..ui.Box.hug()
+                    }) { mut v =>
+                        v.text("settings-heading", "SETTINGS", heading_st)
+                    }
+                    v.col("settings-nav", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: rem * 0.125
+                        pad: ui.Insets.xy(rem * 0.25, 0.0)
+                        ..ui.Box.hug()
+                    }) { mut v =>
+                        for i in 0u64..3u64 {
+                            let sec = ALL_SETTINGS_SECTIONS[i]
+                            bloodarchy.button(
+                                mut v,
+                                "section-${sec.title()}",
+                                sec.title(),
+                                bloodarchy.ButtonOptions {
+                                    variant: .Secondary
+                                    selected: sec == app.settings.section
+                                    icon: .Some(sec.icon())
+                                    w: .Fill
+                                    justify: .Start
+                                    ..bloodarchy.ButtonOptions {}
+                                },
+                                ctx,
+                                .Some(.SelectSettingsSection { section: sec }),
+                            )
+                        }
+                    }
+                }
+
+                bloodarchy.vdivider(mut v, "settings-divider", ctx)
+
+                // Right detail pane
+                v.col("settings-detail", ui.Box {
+                    style: content_st
+                    w: .Fill
+                    h: .Fill
+                    ..ui.Box.fill()
+                }) { mut v =>
+                    // Header bar with section title + Close button
+                    v.row("settings-header", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: bar_h }
+                        align: .Center
+                        justify: .SpaceBetween
+                        pad: ui.Insets { left: rem * 1.25, top: 0.0, right: rem * 0.25, bottom: 0.0 }
+                        ..ui.Box.hug()
+                    }) { mut v =>
+                        v.text("section-title", app.settings.section.title(), section_title_st)
+                        bloodarchy.button(
+                            mut v,
+                            "close-settings",
+                            "",
+                            bloodarchy.ButtonOptions {
+                                variant: .Secondary
+                                icon: .Some(.Close)
+                                pad_x: rem * 0.375
+                                pad_y: rem * 0.375
+                                ..bloodarchy.ButtonOptions {}
+                            },
+                            ctx,
+                            .Some(.CloseSettings),
+                        )
+                    }
+                    bloodarchy.hdivider(mut v, "settings-header-divider", ctx)
+
+                    // Optional settings error banner
+                    if app.settings_problem is .Some(prob) {
+                        v.row("settings-problem", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets.xy(rem * 1.25, rem * 0.5)
+                            ..ui.Box.hug()
+                        }) { mut v =>
+                            v.text("problem-text", prob, problem_st)
+                        }
+                        bloodarchy.hdivider(mut v, "settings-problem-divider", ctx)
+                    }
+
+                    // Scrollable section body
+                    v.scroll("settings-page", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        gap: rem * 1.5
+                        pad: ui.Insets {
+                            left: rem * 1.25
+                            top: rem * 1.25
+                            right: rem * 1.75
+                            bottom: rem * 1.5
+                        }
+                        ..ui.Box.fill()
+                    }) { mut v =>
+                        match app.settings.section {
+                            .Appearance => draw_appearance_page(app, mut v, ctx)
+                            .Notes => draw_notes_page(app, mut v, ctx)
+                            .About => draw_about_page(mut v, ctx)
+                        }
+                    }
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_appearance_page(app: Brouyon, mut v: ui.View<Msg>, ctx: bloodarchy.Context) {
+    let rem = ctx.rem
+    let theme_idx = match app.config.theme {
+        .Omarchy => 0u64
+        .Light => 1u64
+        .Dark => 2u64
+    }
+
+    bloodarchy.section(mut v, "sec-theme", "THEME", THEME_HELP, ctx) { mut v =>
+        bloodarchy.segmented(mut v, "theme-row", ["Omarchy", "Light", "Dark"], theme_idx, ctx, { idx =>
+            let mode = if idx == 0u64 {
+                ThemeMode.Omarchy
+            } else if idx == 1u64 {
+                ThemeMode.Light
+            } else {
+                ThemeMode.Dark
+            }
+            Msg.SetTheme { mode }
+        })
+    }
+
+    let pct = app.config.text_percent
+    bloodarchy.section(mut v, "sec-text-size", "TEXT SIZE", TEXT_SIZE_HELP, ctx) { mut v =>
+        v.row("text-size-row", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.375, ..ui.Box.hug() }) { mut v =>
+            bloodarchy.button(
+                mut v, "text-smaller", "−",
+                bloodarchy.ButtonOptions { variant: .Outline, disabled: pct.value <= bloodarchy.TEXT_PERCENT_MIN, ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.SetTextPercent { percent: pct.smaller() }),
+            )
+            bloodarchy.button(
+                mut v, "text-reset", "${pct.value} %",
+                bloodarchy.ButtonOptions { variant: .Outline, ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.SetTextPercent { percent: bloodarchy.TextPercent.default_val() }),
+            )
+            bloodarchy.button(
+                mut v, "text-larger", "+",
+                bloodarchy.ButtonOptions { variant: .Outline, disabled: pct.value >= bloodarchy.TEXT_PERCENT_MAX, ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.SetTextPercent { percent: pct.larger() }),
+            )
+        }
+    }
+}
+
+priv fn draw_notes_page(app: Brouyon, mut v: ui.View<Msg>, ctx: bloodarchy.Context) {
+    let rem = ctx.rem
+    let bold_st = ctx.bold_style(mut v)
+    let at_default = app.config.notes_dir == app.config.default_notes_dir
+
+    bloodarchy.section(mut v, "sec-folder", "FOLDER", FOLDER_HELP, ctx) { mut v =>
+        v.text_box("folder-path", app.config.notes_dir.path, .Fill, .Hug, bold_st)
+        v.row("folder-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.375, ..ui.Box.hug() }) { mut v =>
+            bloodarchy.button(
+                mut v, "choose-folder", "Choose folder…",
+                bloodarchy.ButtonOptions { variant: .Outline, icon: .Some(.Folder), ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.ChooseFolder),
+            )
+            bloodarchy.button(
+                mut v, "default-folder", "Use the default folder",
+                bloodarchy.ButtonOptions { variant: .Outline, disabled: at_default, ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.UseDefaultFolder),
+            )
+            bloodarchy.button(
+                mut v, "open-folder", "Open folder",
+                bloodarchy.ButtonOptions { variant: .Outline, icon: .Some(.ExternalLink), ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.OpenFolder),
+            )
+        }
+    }
+
+    let opts = idle_options(app.config.idle)
+    let labels: Vec<str> = []
+    for o in opts {
+        labels.push(idle_label(o))
+    }
+    let sel_opt: Option<u64> = .Some(idle_index_of(opts, app.config.idle))
+
+    bloodarchy.section(mut v, "sec-idle", "BLANK NOTE", IDLE_HELP, ctx) { mut v =>
+        bloodarchy.select(
+            mut v,
+            "idle-choice",
+            "Never",
+            labels.view_of(),
+            sel_opt,
+            app.settings.idle_dropdown_open,
+            app.settings.idle_cursor,
+            bloodarchy.SelectOptions { w: .Fixed { pt: rem * 15.0 } },
+            ctx,
+            .ToggleIdleDropdown,
+            { idx => Msg.PickIdle { idle: opts[idx] } },
+        )
+    }
+}
+
+priv fn draw_about_page(mut v: ui.View<Msg>, ctx: bloodarchy.Context) {
+    let rem = ctx.rem
+    let bold_st = ctx.bold_style(mut v)
+    let body_st = ctx.body_style(mut v)
+    let desc_st = ctx.secondary_style(mut v)
+
+    bloodarchy.section(mut v, "sec-about", "BROUYON", "", ctx) { mut v =>
+        v.text("version", "Version 0.3.0", bold_st)
+        v.text_box("tagline", "Quick notes in Markdown, always on a blank page.", .Fill, .Hug, desc_st)
+        v.text("author", "Made by Pierre Svaert (314r).", body_st)
+        v.row("about-links", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.375, ..ui.Box.hug() }) { mut v =>
+            bloodarchy.button(
+                mut v, "source-code", "Source code",
+                bloodarchy.ButtonOptions { variant: .Outline, icon: .Some(.ExternalLink), ..bloodarchy.ButtonOptions {} },
+                ctx, .Some(.OpenSourceCode),
+            )
+        }
+    }
+
+    bloodarchy.section(mut v, "sec-thanks", "THANKS TO", ABOUT_THANKS, ctx) { mut _v => }
+}

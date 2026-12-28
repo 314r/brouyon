@@ -1,0 +1,29 @@
+namespace brouyon
+
+test "folder watcher ignores temp files and detects real note writes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/brouyon-watch-test-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let fw = FolderWatcher.open([dir.clone()], false)
+        defer FolderWatcher.close(move fw)
+
+        // Writing a .~ temp file should not trigger a change.
+        std.sys.Fs.write(bloodarchy.path_join(dir, ".~note.md.tmp"), std.bytes.of_str("draft"))?
+        std.sys.Clock.sleep(std.time.millis(60i64))
+        assert !fw.poll_changed()
+
+        // Renaming into a real .md note should trigger a change.
+        std.sys.Fs.rename(bloodarchy.path_join(dir, ".~note.md.tmp"), bloodarchy.path_join(dir, "note.md"))?
+        let saw = false
+        for _ in 0u64..20u64 {
+            std.sys.Clock.sleep(std.time.millis(30i64))
+            if fw.poll_changed() {
+                saw = true
+                break
+            }
+        }
+        assert saw
+    }
+}

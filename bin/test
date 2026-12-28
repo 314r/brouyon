@@ -1,14 +1,18 @@
 #!/bin/sh
-# Runs formatting, tests with Linux's and Mac's look, clippy, the third-party
-# license check (bin/licenses rewrites THIRD-PARTY-LICENSES.txt), and tools/lint.
+# Runs typecheck, the full Brouyon Blood test suite, the third-party license
+# check (bin/licenses rewrites THIRD-PARTY-LICENSES.txt), and tools/lint.
 set -eu
 
 cd "$(dirname "$0")/.."
-cargo fmt --check
-cargo test "$@"
-# Again with what a Mac shows, which Linux can draw too.
-cargo test --features mac-look "$@"
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --features mac-look -- -D warnings
+if [ ! -d pkg/ui ]; then
+    echo "error: pkg/ui is missing; run ./bin/setup first" >&2
+    exit 1
+fi
+./bin/sync-bloodarchy
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$PWD/bin/wgpu-cc"
+
+blood check app/
+blood test app/ "$@"
 python3 tools/third-party-licenses --check
 tools/lint

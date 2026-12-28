@@ -1,0 +1,31 @@
+namespace brouyon
+
+test "bundled light and dark themes have WCAG readable contrast" {
+    let themes = [bloodarchy.Theme.omarchy_default(), flexoki_light()]
+    for t in themes {
+        assert bloodarchy.color_contrast(t.background, t.foreground) >= 4.5
+        assert bloodarchy.color_contrast(t.background, t.secondary) >= 4.5
+        assert bloodarchy.color_contrast(t.background, t.accent) >= 4.5
+        assert bloodarchy.color_contrast(t.background, t.danger) >= 4.5
+        assert bloodarchy.color_contrast(t.background, t.warning) >= 4.5
+        assert bloodarchy.color_contrast(t.background, t.success) >= 4.5
+        assert bloodarchy.color_contrast(t.accent, t.on_accent) >= 4.5
+    }
+}
+
+test "theme_for_mode resolves Omarchy, Light, and Dark modes" {
+    provide { std.sys.MemFs } {
+        let palette = "background = '#2e3440'\nforeground = '#eceff4'\naccent = '#88c0d0'\nred = '#bf616a'\ngreen = '#a3be8c'\nyellow = '#ebcb8b'\n"
+        std.sys.Fs.make_dir_all("/home/.local/state/omarchy/current/theme")?
+        std.sys.Fs.write("/home/.local/state/omarchy/current/theme/colors.toml", std.bytes.of_str(palette))?
+        std.sys.Fs.write("/home/.local/state/omarchy/current/theme.name", std.bytes.of_str("Nord"))?
+
+        let om = theme_for_mode(.Omarchy, "/home")
+        assert om.name == "Nord"
+        assert theme_for_mode(.Light, "/home").name == "Flexoki Light"
+        assert theme_for_mode(.Dark, "/home").name == "Tokyo Night"
+        assert theme_for_mode_with(.Omarchy, om).name == "Nord"
+        assert theme_for_mode_with(.Light, om).name == "Flexoki Light"
+        assert theme_for_mode_with(.Dark, om).name == "Tokyo Night"
+    }
+}

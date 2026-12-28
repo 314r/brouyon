@@ -1,0 +1,355 @@
+namespace brouyon
+
+/// Linux / Omarchy entry point for Brouyon in Blood (powered by Bloodarchy).
+///
+/// Supports:
+/// - Normal interactive desktop launch (`brouyon`)
+/// - Offscreen visual verification:
+///     `brouyon --headless-render <out.png> [--sample] [--settings] [--light]`
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        StoreGap.Noop,
+    } {
+        run_main()
+    }
+}
+
+priv fn run_main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Unix,
+    std.os.Libc,
+    ui.WindowHost,
+    StoreGap,
+} {
+    let args = std.os.args()
+    let headless_out: Option<str> = .None
+    let headless_sample = false
+    let headless_settings = false
+    let headless_light = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless-render" && i + 1u64 < args.len() {
+            headless_out = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a == "--sample" {
+            headless_sample = true
+        } else if a == "--settings" {
+            headless_settings = true
+        } else if a == "--light" {
+            headless_light = true
+        }
+        i += 1u64
+    }
+
+    if headless_out is .Some(out_path) {
+        return run_headless_render(out_path, headless_sample, headless_settings, headless_light)
+    }
+
+    run_desktop()
+}
+
+priv fn refresh_clock(mut app: Brouyon) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(wall) catch {
+        std.sys.IoError { .. } => app.tz_offset_secs
+    }
+    app.tz_offset_secs = off
+    app.now_dt = std.time.at_offset(wall, off)
+}
+
+priv fn replace_watcher(mut slot: Option<FolderWatcher>, move next: Option<FolderWatcher>) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut slot, move next)
+    if move prev is .Some(w) {
+        FolderWatcher.close(move w)
+    }
+}
+
+priv fn run_desktop() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Unix,
+    std.os.Libc,
+    ui.WindowHost,
+    StoreGap,
+} {
+    let (cfg, load_problem) = Config.load()
+    let startup_problem = load_problem
+
+    // Open configured notes folder; if broken and non-default, fall back to default folder.
+    let store_opt: Option<Store> = try {
+        .Some(Store.open(cfg.notes_dir.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if cfg.notes_dir != cfg.default_notes_dir {
+                startup_problem = .Some("Couldn't use ${cfg.notes_dir.path} (${bloodarchy.io_kind_label(kind)}); using default folder.")
+                cfg.notes_dir = cfg.default_notes_dir.clone()
+                try {
+                    .Some(Store.open(cfg.notes_dir.clone())?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(store) = move store_opt else {
+        return 1u8
+    }
+
+    // Open Omarchy desktop state without blocking Frame 1 on `fc-match`; bold/italic faces,
+    // Lucide icons, notes watcher, and Hyprland reload socket arm right after Frame 1 paints.
+    let omarchy = bloodarchy.DesktopState.open()
+    let theme = theme_for_mode_with(cfg.theme, omarchy.theme)
+    let app = Brouyon.new(move store, move cfg, move omarchy, move theme)
+    app.problem = move startup_problem
+    app.enable_watchers = true
+
+    let notes_watcher: Option<FolderWatcher> = .None
+    let hypr = bloodarchy.HyprlandWatcher.empty()
+    let watchers_armed = false
+    let last_watch_poll_ns = 0u64
+    let last_clock_ns = 0u64
+
+    let r = ui.app.Runner.open<WinId, Msg>()
+    r.set_quit_policy(.Ask)
+    // Sleep cleanly in `poll()` for 250 ms while idle (0 Wayland commits, ~0% idle CPU),
+    // waking immediately on any input event and checking background watchers at ~4 Hz.
+    r.set_idle_wait_ms(250u64)
+
+    loop {
+        let now_before = r.now_ns()
+        app.now_ns = now_before
+        if last_clock_ns == 0u64 || now_before >= last_clock_ns + 1_000_000_000u64 {
+            refresh_clock(mut app)
+            last_clock_ns = if now_before == 0u64 { 1u64 } else { now_before }
+        }
+        if !r.next(mut app, declare_shell, draw_window, Brouyon.on) {
+            break
+        }
+        let now_after = r.now_ns()
+        app.now_ns = now_after
+
+        let (host_effects, notes_dir_changed, core_mutated) = app.drain_core_effects()
+        let dirty = core_mutated
+
+        if notes_dir_changed {
+            replace_watcher(mut notes_watcher, .Some(FolderWatcher.open(app.store.folders(), false)))
+        }
+
+        for eff in move host_effects {
+            match move eff {
+                .WriteClipboard { text } => {
+                    let _ = r.with_window(.Main) { mut win =>
+                        let _ = win.clipboard_write(text)
+                    }
+                }
+                .ReadClipboardForPaste => {
+                    let clip: Option<str> = .None
+                    let _ = r.with_window(.Main) { mut win =>
+                        clip = win.clipboard_read()
+                    }
+                    if move clip is .Some(text) {
+                        if app.editor.paste_text(text) {
+                            app.seen_version = app.editor.text_version
+                            app.save_state.changed()
+                            app.schedule_idle()
+                            app.schedule_save()
+                            dirty = true
+                        }
+                    }
+                }
+                .OpenSystem { target } => {
+                    let _ = bloodarchy.open_with_system(target)
+                }
+                .ChooseFolder => {
+                    match bloodarchy.choose_folder_dialog("Choose notes folder", app.config.notes_dir.path) {
+                        .Ok(.Some(chosen)) => {
+                            if app.set_notes_dir_now(.Some(NotesDir.new(chosen))) {
+                                replace_watcher(mut notes_watcher, .Some(FolderWatcher.open(app.store.folders(), false)))
+                            }
+                            dirty = true
+                        }
+                        .Ok(.None) => {}
+                        .Err(err) => {
+                            app.settings_problem = .Some("Couldn't choose a folder: ${err}")
+                            dirty = true
+                        }
+                    }
+                }
+                .SyncIcons { win } => {
+                    if win == .Main {
+                        if app.omarchy.load_fonts_once() {
+                            r.set_fonts(app.omarchy.desktop.fonts.to_font_set())
+                            dirty = true
+                        }
+                        let px = bloodarchy.icon_px_for(app.rem_px(), app.main_info.scale)
+                        if bloodarchy.sync_runner_icons(mut r, .Main, mut app.icons_main, app.theme, px) {
+                            app.icons_ready_main = true
+                            dirty = true
+                        }
+                    } else {
+                        let px = bloodarchy.icon_px_for(app.rem_px(), app.settings_info.scale)
+                        if bloodarchy.sync_runner_icons(mut r, .Settings, mut app.icons_settings, app.theme, px) {
+                            app.icons_ready_settings = true
+                            dirty = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Arm flat notes-folder watcher + Hyprland reload socket right after Turn 1 opens.
+        if !watchers_armed && app.enable_watchers && !app.should_quit {
+            watchers_armed = true
+            replace_watcher(mut notes_watcher, .Some(FolderWatcher.open(app.store.folders(), false)))
+            hypr.arm_once(app.omarchy.hypr_dir)
+            last_watch_poll_ns = now_after
+        } else if watchers_armed && (now_after == 0u64 || now_after >= last_watch_poll_ns + WATCH_POLL_NS) {
+            last_watch_poll_ns = now_after
+            let nw = std.mem.replace(mut notes_watcher, .None)
+            if move nw is .Some(w) {
+                if w.poll_changed() {
+                    app.sync_with_disk()
+                    dirty = true
+                }
+                replace_watcher(mut notes_watcher, .Some(move w))
+            }
+            let ch = app.omarchy.poll(hypr)
+            if ch.fonts_changed {
+                r.set_fonts(app.omarchy.desktop.fonts.to_font_set())
+            }
+            if ch.theme_changed && app.config.theme == .Omarchy {
+                app.theme = app.omarchy.theme.clone()
+                app.icons_ready_main = false
+                app.icons_ready_settings = false
+            }
+            if ch.scale_changed {
+                app.icons_ready_main = false
+                app.icons_ready_settings = false
+            }
+            if ch.any() {
+                dirty = true
+            }
+        }
+
+        if app.should_quit {
+            r.request_quit()
+            break
+        }
+        if dirty {
+            r.invalidate_all()
+        }
+    }
+
+    // Final safety flush before tearing down handles.
+    if app.flush() is .Some(k) {
+        k.consume()
+    }
+    if move notes_watcher is .Some(w) {
+        FolderWatcher.close(move w)
+    }
+    bloodarchy.HyprlandWatcher.close(move hypr)
+    r.close()
+    0u8
+}
+
+/// Renders Brouyon offscreen with wgpu + FreeType + HarfBuzz + Bloodarchy Lucide SVG atlas
+/// and saves a PNG screenshot at `out_path` for automated visual verification.
+priv fn run_headless_render(
+    out_path: str,
+    sample: bool,
+    show_settings: bool,
+    light_mode: bool,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Unix,
+    ui.WindowHost,
+    StoreGap,
+} {
+    let tmp_dir = "/tmp/brouyon-blood-headless-render"
+    let _ = try std.sys.Fs.remove_tree(tmp_dir)
+    let store = Store.open(NotesDir.new(tmp_dir)) catch {
+        std.sys.IoError { .. } => return 2u8
+    }
+    let cfg = Config.for_test(tmp_dir)
+    cfg.theme = if light_mode { .Light } else { .Dark }
+
+    let omarchy = bloodarchy.DesktopState.open()
+    let _ = omarchy.load_fonts_once()
+    omarchy.corners = bloodarchy.Corners.from_rounding(6.0)
+    let theme = if light_mode { flexoki_light() } else { bloodarchy.Theme.omarchy_default() }
+
+    let sample_id: Option<str> = .None
+    if sample {
+        let _ = try store.create("# Grocery list\n\n- [x] Coffee beans\n- [ ] Sourdough bread\n- [ ] Oat milk\n")
+        let _ = try store.create("# Project ideas\n\n- Build a fast note app in **Blood**\n- Keep *Markdown* readable while editing\n- Add `RENAME_EXCHANGE` conflict protection\n")
+        sample_id = try {
+            .Some(store.create("# Brouyon in Blood\n\nA calm, **keyboard-first** Markdown scratchpad running natively on Linux with `pkg/ui` and `wgpu`.\n\n## Highlights\n\n- Live *italic*, **bold**, ***both***, and ~~strikethrough~~\n- Inline `code spans` and [links](https://blood-lang.org)\n- [x] Atomic conflict-safe saves\n- [ ] Ship to Omarchy desktop\n\n> Notes stay plain `.md` files in your folder.\n")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+    }
+
+    let app = Brouyon.new(move store, move cfg, move omarchy, move theme)
+    app.enable_watchers = false
+    if sample {
+        if sample_id is .Some(sid) {
+            app.select_now(.Note { id: sid })
+        } else if !app.notes.is_empty() {
+            let first_id = app.notes[0u64].id.clone()
+            app.select_now(.Note { id: move first_id })
+        }
+    }
+    if show_settings {
+        app.settings.open = true
+    }
+
+    let r = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)
+    r.set_quit_policy(.Explicit)
+    if !app.omarchy.desktop.fonts.is_empty() {
+        r.set_fonts(app.omarchy.desktop.fonts.to_font_set())
+    }
+
+    // Turn 1: open headless window & initial layout.
+    let _ = r.next(mut app, declare_shell, draw_window, Brouyon.on)
+    // Upload crisp Lucide SVG icons on main window.
+    let px = bloodarchy.icon_px_for(app.rem_px(), 1.0)
+    if bloodarchy.sync_runner_icons(mut r, .Main, mut app.icons_main, app.theme, px) {
+        app.icons_ready_main = true
+    }
+    r.invalidate_all()
+
+    // Turn 2 & 3: resolve cached text measurements & present final GPU frame with icons + fonts.
+    let _ = r.next(mut app, declare_shell, draw_window, Brouyon.on)
+    r.invalidate_all()
+    let _ = r.next(mut app, declare_shell, draw_window, Brouyon.on)
+
+    let saved = false
+    let _ = r.with_window(.Main) { mut win =>
+        saved = win.screenshot(out_path)
+    }
+
+    r.close()
+    let _ = try std.sys.Fs.remove_tree(tmp_dir)
+    if saved { 0u8 } else { 3u8 }
+}

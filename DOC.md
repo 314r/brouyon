@@ -2,7 +2,7 @@
 
 The [README](README.md) covers what Brouyon is and how to install it. This page has the rest:
 every shortcut, how finding, lists, copying and the word count work, where your notes live,
-the settings file, what changes on macOS, and how to work on the code.
+the settings file, and how to work on the code.
 
 ![Brouyon showing a note in Markdown, with a heading, a task list, a quote and inline code, and the list of notes on its left](screenshots/markdown-note.png)
 
@@ -18,13 +18,11 @@ the settings file, what changes on macOS, and how to work on the code.
 | `Ctrl+Shift+Backspace` | Move to Trash |
 | `Ctrl+Shift+T` | Switch between the Notes and Trash tabs |
 | `Esc` | Stop finding, leave the Trash, or close Settings |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo (`Ctrl+Y` also redoes) |
 | `Ctrl+,` | Settings |
 | `Ctrl+Plus`, `Ctrl+Minus`, `Ctrl+0` | Text size |
 | `F1` or `Ctrl+/` | Show these shortcuts |
-| `Ctrl+Q` | Quit |
-
-On macOS, ⌘ takes the place of Ctrl, and ⌥ the place of Alt.
+| `Ctrl+Q` | Quit (`Ctrl+W` closes Settings, or the main window) |
 
 ## Finding a note
 
@@ -37,13 +35,13 @@ In the Trash, the same field looks through the Trash.
 
 ## Lists
 
-Start a line with `- `, `* `, `+ `, `1. ` or `- [ ] `, and Enter starts the next item:
-the same bullet, the next number, or a task still to do. Enter on an item left empty
-goes back a level, and at the first level it ends the list. `Shift+Enter` gives a plain
-new line.
+Start a line with `- `, `* `, `+ `, `1. ` (or `1) `), or `- [ ] `, and Enter starts the
+next item: the same bullet, the next number, or a task still to do. Enter on an item left
+empty goes back a level, and at the first level it ends the list. `Shift+Enter` gives a
+plain new line.
 
 `Ctrl+Enter` ticks the task the cursor is on, or unticks it. On a line that isn't a
-task, it makes it one. Code blocks are left as typed.
+task, it makes it one. Fenced code blocks are left as typed.
 
 ## Copying a note
 
@@ -51,11 +49,11 @@ The copy button under the note, or `Ctrl+Shift+C`, puts the whole note on the cl
 arrow beside the button opens a menu with two ways to copy it, and the button keeps to the
 one you chose last:
 
-- **Copy as Markdown** copies the note exactly as it is written.
-- **Copy as text** leaves out the Markdown that styles it: the `#` of a heading, the marks
-  around bold, italic, struck and code, and the fences of a code block. A link becomes its
-  text followed by its address in brackets. Lists, tasks, quotes and your line breaks stay
-  as you typed them.
+- **Markdown** copies the note exactly as it is written.
+- **text** leaves out the Markdown that styles it: the `#` of a heading, the marks around
+  bold, italic, struck and code, and the fences of a code block. A link becomes its text
+  followed by its address in brackets. Lists, tasks, quotes and your line breaks stay as
+  you typed them.
 
 Notes in the Trash can be copied too. There, a narrow window has no room for the button,
 but the key still works.
@@ -63,8 +61,9 @@ but the key still works.
 ## Counting words
 
 The strip under the note shows how many words it holds, as you type them. It counts what
-someone reading the note would: Markdown marks, the bullet, number or box of a list item,
-and the address of a link are left out. A narrow window has no room for the count.
+someone reading the note would (using Blood's `pkg/md` GFM parser): Markdown marks, the
+bullet, number or box of a list item, and the address of a link are left out. A narrow
+window has no room for the count.
 
 ## Your notes
 
@@ -76,48 +75,47 @@ modified time.
 The Trash is the `.trash` subfolder. Notes stay there until you delete them. Its tab
 shows what you removed, and the Notes tab takes you back to the note you were on.
 
-You can edit, add or remove these files with anything else. Brouyon shows the changes
-as they happen. Files that aren't valid UTF-8 are ignored and left untouched. A note
-that you empty completely has its file removed.
+You can edit, add or remove these files with anything else. Brouyon watches the folder
+with Blood's `pkg/watch` (`inotify` + `epoll`) and shows changes as they happen. Files
+that aren't valid UTF-8 are ignored and left untouched. A note that you empty completely
+has its file removed.
 
-Brouyon never writes over a change it hasn't shown you. If the note you are typing in
-changes elsewhere before your words are saved, they are saved as a new note beside it,
-and you carry on typing there. The strip under the note says so for a moment. Nor
-does it delete one: Delete forever leaves a note that changed since you saw it, and shows
-you what it holds now.
+Brouyon never writes over a change it hasn't shown you. Saves use atomic
+`renameat2(RENAME_EXCHANGE)` so if the note you are typing in changes elsewhere before
+your words are saved, the other version is put back untouched, your words are saved as a
+new note beside it, and you carry on typing there. The strip under the note says so for a
+moment. Nor does it delete a changed note: Delete forever leaves a note that changed since
+you saw it, and shows you what it holds now.
 
 ## Syncing with Dropbox
 
-Brouyon has no sync of its own. Its notes are plain files, so Dropbox can carry them
-between your computers:
+Brouyon has no sync of its own. Its notes are plain files, so Dropbox (or Syncthing) can
+carry them between your computers:
 
-1. In Settings, choose a folder inside your Dropbox as the notes folder, on each
+1. In Settings, choose a folder inside your synced directory as the notes folder on each
    computer. Existing notes don't move by themselves: move the `.md` files and the
    `.trash` folder there once.
-2. On a Mac, mark that folder **Make available offline** in Dropbox, so the notes are
-   always on the disk.
 
-Notes, edits and the Trash then follow you. A note edited on two computers before Dropbox
-has caught up becomes two notes: Dropbox names the second one a "conflicted copy", and
-Brouyon lists it like any other. Nothing is merged and nothing is lost.
+Notes, edits and the Trash then follow you. A note edited on two computers before sync
+has caught up becomes two notes: your sync tool names the second one a conflicted copy,
+and Brouyon lists it like any other. Nothing is merged and nothing is lost.
 
-While it saves, Brouyon writes a file whose name starts with `.~` beside the note, which
-Dropbox doesn't sync.
+While it saves, Brouyon writes a temporary file whose name starts with `.~` beside the
+note, which Dropbox ignores.
 
 ## Settings
 
-The gear under the list of notes, or `Ctrl+,`, opens a floating window for the theme, the
-text size, the notes folder and the delay before a blank note. Moving to another folder
-leaves existing notes where they are.
+The gear under the list of notes, or `Ctrl+,`, opens the Settings overlay for the theme,
+the text size, the notes folder (using `zenity` for the folder picker and `xdg-open` to
+open the folder) and the delay before a blank note. Moving to another folder leaves
+existing notes where they are.
 
-The Light and Dark themes only set the colours. Window transparency, the corners, the
-font and the text size always follow the desktop, whichever theme you pick. Under
-Omarchy's Glassy setting, Brouyon's background goes see-through like a terminal's while
-its text stays solid, and dialogs stay opaque.
+The Light (Flexoki) and Dark (Tokyo Night) themes only set the colours. The corners, font
+and text scale always follow your desktop, whichever theme you pick.
 
 Brouyon saves your choices in `~/.config/brouyon/config.toml`, which you can also edit
-by hand. Your comments are kept, and a file Brouyon can't read is reported rather than
-replaced.
+by hand. Your comments are kept (via Blood's `pkg/toml` editor), and a file Brouyon can't
+parse strictly is reported rather than replaced.
 
 ```toml
 # omarchy follows the desktop's theme and its changes. Or light, or dark.
@@ -137,73 +135,66 @@ notes_dir = "~/Notes"
 copy_as = "markdown"
 ```
 
-## On macOS
-
-Brouyon runs on a Mac too, installed from source as the README says. It works the same, with
-what a Mac expects of an app:
-
-- ⌘ takes the place of Ctrl in every shortcut, and ⌥ the place of Alt. The menu bar lists
-  them, along with ⌘H to hide Brouyon, ⌘M to minimise it and ⌘W to close it.
-- Closing the window quits Brouyon, after saving the note, as on Linux.
-- The window's buttons sit at the top left, over the list. The empty part of the header, and
-  the edge above the note, move the window, and a double click zooms it.
-- The theme called Omarchy is called System, and follows macOS between light and dark:
-  [Flexoki](https://stephango.com/flexoki) by Steph Ango in light, and
-  [Tokyo Night](https://github.com/tokyo-night/tokyo-night-vscode-theme) by Enkia in dark,
-  the same palettes as the Light and Dark themes. In `config.toml` it is still `omarchy`.
-- Every theme takes the accent colour chosen in System Settings, for the note being shown
-  among others. The list lets the desktop show through, the corners are rounded as a Mac's
-  are, and the font is Menlo. Nothing else follows the desktop.
-- Notes and settings are in the same places: `~/.local/share/brouyon/` and
-  `~/.config/brouyon/config.toml`.
-
 ## Development
 
-Brouyon is built with [Rune](https://github.com/anomalyco/rune). `Cargo.toml` pins a single
-Rune revision for both the crate and its `[patch.crates-io]` entries; `tools/lint` checks that
-they stay in step.
+Brouyon is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) using
+`pkg/ui` (backed by [wgpu-native](https://github.com/gfx-rs/wgpu-native) `v29` on Vulkan,
+FreeType, HarfBuzz and Fontconfig) and [Bloodarchy](https://github.com/314r/bloodarchy)
+for Omarchy desktop integration, icons and controls.
+
+### Workspace setup
+
+Install Blood `v0.0.19` (`~/.blood/bin/blood`) and `wgpu-native` `v29` under
+`~/.local/wgpu-native` (or set `WGPU_NATIVE_PREFIX`), then populate the gitignored `pkg/`
+workspace members:
 
 ```sh
-bin/test
+./bin/setup
 ```
 
-This checks formatting (`cargo fmt --check`), runs the tests and Clippy with Linux's look and
-then with a Mac's, checks that `THIRD-PARTY-LICENSES.txt` still matches `Cargo.lock`, and runs
-the repository rules in `tools/lint`. After a dependency change, rewrite the license file with
-`bin/licenses`.
+`./bin/setup` fetches `anomalyco/blood` `v0.0.19` `pkg/{abi,ui,verify}` into `pkg/`
+(needed until `anomalyco/blood#229` is fixed on Linux) and fetches the matching
+`Bloodarchy` revision into `pkg/bloodarchy/` (or syncs `BLOODARCHY_DIR` when set).
 
-To check the TLA+ model of Brouyon's save, focus-sync, crash-recovery and close protocol
-(`verify/SaveAndLeave.tla`) with TLC, and to verify that every regression patch in `guards/`
-is still caught:
+### Tests and checks
 
 ```sh
-verify/check
-tools/prove-guards
+./bin/test
 ```
 
-Run the app on throwaway notes and settings, kept in `/tmp/brouyon-dev`, so it doesn't
-touch your real ones. It still follows your real theme and transparency, which it only
-reads:
+This typechecks `app/` with `blood check app/`, runs the full test suite (`blood test app/`,
+including unit tests, headless UI scene tests, and the `pkg/verify` finite-state model check
+of the `NothingLost` save invariant in `app/src/verify_tests.blood`), checks that
+`THIRD-PARTY-LICENSES.txt` matches `tools/third-party-licenses.toml`, and runs the
+repository rules in `tools/lint`.
+
+After changing `package.lock` or `tools/third-party-licenses.toml`, rewrite the license
+file with:
 
 ```sh
-bin/dev
+./bin/licenses
 ```
 
-To review every screen as an image, with no window on the desktop (using Rune's headless
-renderer):
+### Running and building
+
+Run the app on throwaway notes and settings kept in `/tmp/brouyon-dev`, so it never
+touches your real ones (it still reads your live Omarchy theme and font settings):
 
 ```sh
-BROUYON_SCREENSHOTS=/tmp/brouyon-shots cargo test screenshots -- --ignored
+./bin/dev
 ```
 
-This renders `markdown-note.png` (used at the top of this page as
-`screenshots/markdown-note.png`), `light.png`, `find.png`, `shortcuts.png`, `confirm.png` and
-`glassy.png`, and checks on Linux that the glassy background is see-through while dialogs stay
-opaque.
+Build the release binary (`target/brouyon`):
 
-What a Mac shows, its keys and its labels compile on Linux too: code and tests ask
-`look::MAC`, which `cargo test --features mac-look` makes true there. Only the macOS
-defaults in `src/macos.rs` branch on `target_os = "macos"`. The workflow in
-`.github/workflows/macos.yml` builds and tests Brouyon on a Mac at every push.
-`tools/macos-icon` rewrites `macos/brouyon.icns`, the app's icon there, from
-`macos/brouyon.svg`, and needs `rsvg-convert`.
+```sh
+./bin/build
+```
+
+Render an offscreen screenshot with no window on the desktop (using `pkg/ui`'s headless
+wgpu renderer):
+
+```sh
+./target/brouyon --headless-render /tmp/brouyon.png --sample
+./target/brouyon --headless-render /tmp/brouyon-settings.png --settings
+./target/brouyon --headless-render /tmp/brouyon-light.png --sample --light
+```

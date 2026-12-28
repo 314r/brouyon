@@ -1,0 +1,19 @@
+Workspace {
+    toolchain: "0.0.19"
+    members: [
+        "app"
+        "pkg/bloodarchy"
+        "pkg/abi"
+        "pkg/ui"
+        "pkg/ui/app"
+        "pkg/ui/authority"
+        "pkg/ui/doc"
+        "pkg/ui/handoff"
+        "pkg/ui/render_plan"
+        "pkg/ui/tokens"
+        "pkg/verify"
+    ]
+    grants: [
+        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

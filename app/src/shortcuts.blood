@@ -1,0 +1,41 @@
+namespace brouyon
+
+/// Linux modifier helpers for `pkg/ui`.
+/// Per `pkg/ui/linux/AGENTS.md`, Linux `Ctrl` maps to `ui.Mods.cmd`,
+/// `Alt` maps to `ui.Mods.opt`, `Shift` maps to `ui.Mods.shift`,
+/// and `Super` maps to `ui.Mods.ctrl`.
+pub fn mod_none() -> ui.Mods { ui.Mods {} }
+pub fn mod_ctrl() -> ui.Mods { ui.Mods { cmd: true } }
+pub fn mod_ctrl_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
+pub fn mod_alt() -> ui.Mods { ui.Mods { opt: true } }
+pub fn mod_shift() -> ui.Mods { ui.Mods { shift: true } }
+
+pub const SHORTCUT_NEW_NOTE: str = "Ctrl+N"
+pub const SHORTCUT_FIND_NOTE: str = "Ctrl+F"
+pub const SHORTCUT_PREV_NEXT: str = "Alt+↑ / Alt+↓"
+pub const SHORTCUT_TOGGLE_TASK: str = "Ctrl+Enter"
+pub const SHORTCUT_COPY_NOTE: str = "Ctrl+Shift+C"
+pub const SHORTCUT_MOVE_TO_TRASH: str = "Ctrl+Shift+Backspace"
+pub const SHORTCUT_TOGGLE_TRASH: str = "Ctrl+Shift+T"
+pub const SHORTCUT_ESCAPE: str = "Esc"
+pub const SHORTCUT_UNDO_REDO: str = "Ctrl+Z / Ctrl+Shift+Z"
+pub const SHORTCUT_SETTINGS: str = "Ctrl+,"
+pub const SHORTCUT_TEXT_SIZE: str = "Ctrl+Plus, Ctrl+Minus, Ctrl+0"
+pub const SHORTCUT_HELP: str = "F1"
+pub const SHORTCUT_QUIT: str = "Ctrl+Q"
+
+pub const ALL_SHORTCUTS: [(str, str); 13] = [
+    (SHORTCUT_NEW_NOTE, "New note")
+    (SHORTCUT_FIND_NOTE, "Find a note")
+    (SHORTCUT_PREV_NEXT, "Previous / next note")
+    (SHORTCUT_TOGGLE_TASK, "Tick a task")
+    (SHORTCUT_COPY_NOTE, "Copy the note")
+    (SHORTCUT_MOVE_TO_TRASH, "Move to Trash")
+    (SHORTCUT_TOGGLE_TRASH, "Switch between Notes and Trash")
+    (SHORTCUT_ESCAPE, "Stop finding, or leave the Trash")
+    (SHORTCUT_UNDO_REDO, "Undo / redo")
+    (SHORTCUT_SETTINGS, "Settings")
+    (SHORTCUT_TEXT_SIZE, "Text size")
+    (SHORTCUT_HELP, "These shortcuts")
+    (SHORTCUT_QUIT, "Quit")
+]
