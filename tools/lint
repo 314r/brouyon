@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 AUTHOR = "Pierre Svaert (314r)"
-NOT_OURS_DIRS = ("LICENSES/", "pkg/", ".blood/", "target/")
+NOT_OURS_DIRS = ("LICENSES/", ".blood/", "target/")
 NOT_OURS_FILES = {"package.lock", "THIRD-PARTY-LICENSES.txt", "tools/lint"}
 
 
@@ -29,7 +29,7 @@ def tracked():
             p
             for p in ROOT.rglob("*")
             if p.is_file()
-            and not any(part in ("target", ".git", ".blood", "pkg") for part in p.parts)
+            and not any(part in ("target", ".git", ".blood") for part in p.parts)
         ]
     for path in paths:
         name = path.relative_to(ROOT).as_posix()
@@ -140,11 +140,12 @@ def versions_match(files):
 
 def blood_toolchain_versions_match(files):
     ws = re.search(r'toolchain:\s*"([^"]+)"', files.get("workspace.blood", ""))
-    setup = re.search(r'BLOOD_TAG="v([^"]+)"', files.get("bin/setup", ""))
+    lock_text = (ROOT / "package.lock").read_text(encoding="utf-8") if (ROOT / "package.lock").is_file() else ""
+    lock_tags = sorted(set(re.findall(r'ref:\s*"refs/tags/v([^"]+)"', lock_text)))
     blood_comp = next((c.get("version") for c in components() if c.get("name") == "Blood"), None)
     found = {
         "workspace.blood": ws.group(1) if ws else None,
-        "bin/setup": setup.group(1) if setup else None,
+        "package.lock": lock_tags[0] if len(lock_tags) == 1 else str(lock_tags),
         "tools/third-party-licenses.toml": blood_comp,
     }
     ci = files.get(".github/workflows/linux.yml", "")

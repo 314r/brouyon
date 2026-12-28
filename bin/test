@@ -4,13 +4,7 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-if [ ! -d pkg/ui ]; then
-    echo "error: pkg/ui is missing; run ./bin/setup first" >&2
-    exit 1
-fi
-./bin/sync-bloodarchy
 export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CC="$PWD/bin/wgpu-cc"
 
 blood check app/
 blood test app/ "$@"

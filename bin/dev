@@ -4,14 +4,14 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-if [ ! -d pkg/ui ]; then
-    echo "error: pkg/ui is missing; run ./bin/setup first" >&2
-    exit 1
-fi
-./bin/sync-bloodarchy
 export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CC="$PWD/bin/wgpu-cc"
 dev=/tmp/brouyon-dev
+
+if [ -z "${BLOOD_CC:-}" ] && [ ! -f /usr/local/include/webgpu/webgpu.h ] && [ ! -f /usr/include/webgpu/webgpu.h ]; then
+    echo "Note: webgpu/webgpu.h not found in /usr/local/include or /usr/include." >&2
+    echo "Until anomalyco/blood#5959 is fixed, install wgpu-native v29 under /usr/local" >&2
+    echo "(include/webgpu -> /usr/local/include/webgpu, lib/libwgpu_native.so -> /usr/local/lib)." >&2
+fi
 
 mkdir -p target
 blood build brouyon.main -o target/brouyon-dev

@@ -4,17 +4,22 @@ Package {
     src: "src"
     entry: "brouyon.main"
     deps: [
-        Dep { name: "bloodarchy", source: .Path { path: "../pkg/bloodarchy" }, allow_ffi: true }
-        Dep { name: "ui", allow_ffi: true }
-        Dep { name: "ui.app", allow_ffi: true }
-        Dep { name: "ui.tokens" }
+        Dep {
+            name: "bloodarchy"
+            source: .Git { url: "https://github.com/314r/bloodarchy.git", rev: "34d42789e9e1236fa063e7fdadc710845b0e14a5" }
+            caps: [.Env, .Fs, .Net, .Process]
+            allow_ffi: true
+        }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "md", source: .Blood }
         Dep { name: "toml", source: .Blood }
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [
-        Dep { name: "verify" }
+        Dep { name: "verify", source: .Blood }
     ]
     ffi: Ffi {}
 }

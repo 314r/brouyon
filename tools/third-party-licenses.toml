@@ -2,22 +2,23 @@
 project = "Brouyon"
 
 # Licenses shipped components may use. deny.toml's [licenses] allow, when present, wins.
-allow = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BlueOak-1.0.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC-BY-4.0", "CC0-1.0", "CDLA-Permissive-2.0", "CC-BY-3.0", "HPND", "ISC", "LicenseRef-FDLIBM", "MIT", "MIT-0", "MIT-CMU", "MPL-2.0", "OFL-1.1", "PSF-2.0", "Python-2.0", "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "Zlib"]
+allow = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BlueOak-1.0.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC-BY-4.0", "CC0-1.0", "CDLA-Permissive-2.0", "CC-BY-3.0", "HPND", "HPND-sell-variant", "ISC", "LicenseRef-FDLIBM", "MIT", "MIT-0", "MIT-CMU", "MPL-2.0", "OFL-1.1", "PSF-2.0", "Python-2.0", "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "Zlib"]
 
 [[component]]
-# Blood toolchain, standard library, locked packages (md, toml, watch, time, svg, color, xml, ansi, walk),
-# and pkg/{abi,ui,verify} fetched by bin/setup. Blood's stdlib and pkg/ui/linux/third_party include
-# Unicode tables, Zmij, Dragonbox, FDLIBM, Zstandard/libdeflate, and wayland-protocols stubs.
+# Blood toolchain, standard library, and locked first-party packages (ui, ui.app, ui.tokens,
+# md, toml, watch, time, verify, svg, color, xml, ansi, walk, abi, gpu, motion). Blood's
+# stdlib and pkg/ui/linux include Unicode tables, Zmij, Dragonbox, FDLIBM, Zstandard/libdeflate,
+# wayland-protocols, and wlr-protocols stubs.
 name = "Blood"
-version = "0.0.19"
+version = "0.0.26"
 source = "https://github.com/anomalyco/blood"
-spdx = "MIT AND Apache-2.0 WITH LLVM-exception AND BSD-3-Clause AND Unicode-3.0 AND LicenseRef-FDLIBM"
+spdx = "MIT AND Apache-2.0 WITH LLVM-exception AND BSD-3-Clause AND HPND-sell-variant AND Unicode-3.0 AND LicenseRef-FDLIBM"
 files = [
   "LICENSES/MIT-blood.txt",
   "LICENSES/THIRD-PARTY-NOTICES-blood.md",
   "LICENSES/UNICODE-LICENSE.txt",
 ]
-paths = ["package.lock", "bin/setup"]
+paths = ["package.lock"]
 
 [[component]]
 # Omarchy desktop integration, theme loader, Lucide icon atlas, and UI controls for Blood pkg/ui.
@@ -25,21 +26,22 @@ name = "Bloodarchy"
 source = "https://github.com/314r/bloodarchy"
 spdx = "MIT"
 files = ["LICENSE"]
-paths = ["app/package.blood", "bin/setup"]
+paths = ["app/package.blood", "package.lock"]
 
 [[component]]
 # Embedded 24x24 stroke SVG icons shipped via Bloodarchy's IconAtlas (with Feather-derived icons under MIT).
 name = "Lucide"
+version = "1.96.0"
 source = "https://lucide.dev"
 spdx = "ISC AND MIT"
 files = ["LICENSES/ISC-lucide.txt"]
 paths = ["app/src/main.blood"]
 
 [[component]]
-# Vulkan WebGPU library linked by Blood's pkg/ui via bin/wgpu-cc.
+# Vulkan WebGPU library linked by Blood's pkg/ui.
 name = "wgpu-native"
 version = "29.0.1.1"
 source = "https://github.com/gfx-rs/wgpu-native"
 spdx = "MIT OR Apache-2.0"
 files = ["LICENSES/MIT-wgpu-native.txt"]
-paths = ["bin/wgpu-cc"]
+paths = ["bin/wgpu-clang"]

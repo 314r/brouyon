@@ -137,24 +137,25 @@ copy_as = "markdown"
 
 ## Development
 
-Brouyon is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) using
+Brouyon is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) using
 `pkg/ui` (backed by [wgpu-native](https://github.com/gfx-rs/wgpu-native) `v29` on Vulkan,
 FreeType, HarfBuzz and Fontconfig) and [Bloodarchy](https://github.com/314r/bloodarchy)
 for Omarchy desktop integration, icons and controls.
 
 ### Workspace setup
 
-Install Blood `v0.0.19` (`~/.blood/bin/blood`) and `wgpu-native` `v29` under
-`~/.local/wgpu-native` (or set `WGPU_NATIVE_PREFIX`), then populate the gitignored `pkg/`
-workspace members:
+Install Blood `v0.0.26` (`~/.blood/bin/blood`) and `wgpu-native` `v29` under `/usr/local`
+(`include/webgpu/` and `lib/libwgpu_native.so`, which `pkg/ui` searches automatically;
+until `anomalyco/blood#5959` allows user-local `BLOOD_CC` include prefixes for external
+`.Blood` packages, `bin/wgpu-clang` only applies to local `pkg/ui` workspace builds).
+Headless tests via `./bin/test` do not require `wgpu-native`.
+
+Fetch the locked dependencies (`ui`, `ui.app`, `ui.tokens`, `md`, `toml`, `watch`, `time`,
+`verify`, and `bloodarchy` from GitHub):
 
 ```sh
-./bin/setup
+blood pkg fetch
 ```
-
-`./bin/setup` fetches `anomalyco/blood` `v0.0.19` `pkg/{abi,ui,verify}` into `pkg/`
-(needed until `anomalyco/blood#229` is fixed on Linux) and fetches the matching
-`Bloodarchy` revision into `pkg/bloodarchy/` (or syncs `BLOODARCHY_DIR` when set).
 
 ### Tests and checks
 

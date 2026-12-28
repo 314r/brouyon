@@ -1435,8 +1435,8 @@ pub fn declare_shell(app: Brouyon, mut sh: ui.app.Shell<WinId, Msg>) {
             "Brouyon",
             ui.app.WindowSpec {
                 kind: .Standard {
-                    initial_size: ui.app.Size { w: 1060.0, h: 760.0 }
-                    min: .Some(ui.app.Size { w: 480.0, h: 320.0 })
+                    initial_size: ui.Size { w: 1060.0, h: 760.0 }
+                    min: .Some(ui.Size { w: 480.0, h: 320.0 })
                     close: .Ask
                 }
                 theme: ui_theme

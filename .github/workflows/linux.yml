@@ -24,21 +24,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev pkg-config rsync unzip
-      - uses: anomalyco/blood/.github/actions/install-clang-23@v0.0.19
+            libxkbcommon-dev libxcb1-dev libxcb-randr0-dev pkg-config unzip
+      - uses: anomalyco/blood/.github/actions/install-clang-23@v0.0.26
       - name: Point clang at clang-23
         run: sudo ln -sf "$(command -v clang-23)" /usr/local/bin/clang
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
         with:
-          version: "0.0.19"
-      - name: Install wgpu-native v29.0.1.1
+          version: "0.0.26"
+      - name: Install wgpu-native v29.0.1.1 under /usr/local
         run: |
-          mkdir -p "$HOME/.local/wgpu-native"
           curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o /tmp/wgpu.zip
-          unzip -q /tmp/wgpu.zip -d "$HOME/.local/wgpu-native"
+          sudo unzip -q -o /tmp/wgpu.zip -d /usr/local
+          sudo ldconfig
           rm -f /tmp/wgpu.zip
-      - name: Fetch Blood pkg/ui and Bloodarchy
-        run: ./bin/setup
+      - name: Fetch Blood packages
+        run: blood pkg fetch
       - name: Run test suite, license check, and lint
         run: ./bin/test
       - name: Build release binary
