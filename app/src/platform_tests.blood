@@ -59,3 +59,25 @@ test "shortcuts and settings copy adapt cleanly between Linux and macOS" {
     assert platform_titlebar_inset_for(false) == 0.0
     assert platform_titlebar_inset_for(true) == MAC_TITLEBAR_H
 }
+
+test "window size clamps, parses, and round-trips atomically in MemFs" {
+    assert clamp_window_size(0.0, 600.0) is .None
+    assert clamp_window_size(-10.0, 600.0) is .None
+    assert clamp_window_size(200.0, 100.0) == .Some(ui.Size { w: MAIN_MIN_W, h: MAIN_MIN_H })
+    assert clamp_window_size(1234.6, 820.2) == .Some(ui.Size { w: 1235.0, h: 820.0 })
+
+    assert parse_window_size("width = 900\nheight = 640\n") == .Some(ui.Size { w: 900.0, h: 640.0 })
+    assert parse_window_size("width = 900.4\nheight = 640.6\n") == .Some(ui.Size { w: 900.0, h: 641.0 })
+    assert parse_window_size("width = 900\n") is .None
+    assert parse_window_size("not toml [[[") is .None
+
+    provide { std.sys.MemFs } {
+        let dir = "/cfg/brouyon"
+        assert load_window_size_from(dir) is .None
+        assert save_window_size_to(dir, ui.Size { w: 1180.0, h: 820.0 })
+        assert load_window_size_from(dir) == .Some(ui.Size { w: 1180.0, h: 820.0 })
+
+        let saved = std.sys.Fs.read_text("/cfg/brouyon/window.toml")?
+        assert saved == "width = 1180\nheight = 820\n"
+    }
+}

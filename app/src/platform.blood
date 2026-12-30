@@ -22,6 +22,95 @@ pub fn platform_titlebar_inset() -> f32 {
     platform_titlebar_inset_for(is_macos())
 }
 
+/// Persisted macOS window size filename (kept beside `config.toml` so `config.toml` stays user-owned).
+pub const WINDOW_STATE_FILE: str = "window.toml"
+pub const WINDOW_SAVE_DELAY_NS: u64 = 500_000_000u64
+priv const WINDOW_MAX_PT: f32 = 16384.0
+
+pub fn window_state_dir(config_path: str) -> str {
+    path_parent(config_path) ?? "."
+}
+
+/// Validates, clamps to `[MAIN_MIN_*, 16384]`, and rounds a logical window size to whole points.
+pub fn clamp_window_size(w: f32, h: f32) -> Option<ui.Size> {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    let cw = if w < MAIN_MIN_W { MAIN_MIN_W } else if w > WINDOW_MAX_PT { WINDOW_MAX_PT } else { w }
+    let ch = if h < MAIN_MIN_H { MAIN_MIN_H } else if h > WINDOW_MAX_PT { WINDOW_MAX_PT } else { h }
+    .Some(ui.Size {
+        w: (cw + 0.5).to_u64().to_f32()
+        h: (ch + 0.5).to_u64().to_f32()
+    })
+}
+
+/// Parses `window.toml` (`width` and `height` in logical points).
+pub fn parse_window_size(contents: str) -> Option<ui.Size> {
+    if contents.trim().is_empty() {
+        return .None
+    }
+    let doc = toml.parse_with(contents, .V1_1) catch { toml.Error { .. } => return .None }
+    let w_val = doc.get("width")?
+    let h_val = doc.get("height")?
+    let w: f32 = match w_val {
+        .Int { v } => v.to_f32()
+        .Float { v } => v.to_f32()
+        _ => return .None
+    }
+    let h: f32 = match h_val {
+        .Int { v } => v.to_f32()
+        .Float { v } => v.to_f32()
+        _ => return .None
+    }
+    clamp_window_size(w, h)
+}
+
+/// Formats a logical window size for `window.toml`.
+pub fn format_window_size(size: ui.Size) -> str {
+    let w = (size.w + 0.5).to_u64()
+    let h = (size.h + 0.5).to_u64()
+    "width = ${w}\nheight = ${h}\n"
+}
+
+pub fn load_window_size_from(dir: str) -> Option<ui.Size> needs { std.sys.Fs } {
+    let path = bloodarchy.path_join(dir, WINDOW_STATE_FILE)
+    let contents = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    parse_window_size(contents)
+}
+
+pub fn save_window_size_to(dir: str, size: ui.Size) -> bool needs { std.sys.Fs } {
+    let .Some(clamped) = clamp_window_size(size.w, size.h) else {
+        return false
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        write_atomically(dir, WINDOW_STATE_FILE, format_window_size(clamped))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Loads the last saved main window size on macOS (returns the default size on Linux or first run).
+pub fn platform_load_window_size(config_path: str) -> ui.Size needs { std.sys.Fs } {
+    let def = ui.Size { w: MAIN_DEFAULT_W, h: MAIN_DEFAULT_H }
+    if !is_macos() {
+        return def
+    }
+    load_window_size_from(window_state_dir(config_path)) ?? def
+}
+
+/// Persists the main window size atomically on macOS (no-op on Linux where the WM owns geometry).
+pub fn platform_save_window_size(config_path: str, size: ui.Size) needs { std.sys.Fs } {
+    if !is_macos() {
+        return
+    }
+    let _ = save_window_size_to(window_state_dir(config_path), size)
+}
+
 /// CoreText PostScript names for macOS's built-in Menlo monospace family.
 /// `pkg/ui` (`mac/metal_mac.m`) resolves slash-free specs via `kCTFontNameAttribute`,
 /// and Menlo natively includes `⌘`, `⌥`, `⇧`, `⌃`, `↩`, `⌫`, `↑`, `↓`, and `−`.

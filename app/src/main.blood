@@ -117,9 +117,14 @@ priv fn run_desktop() -> u8 needs {
 
     // Open desktop state without blocking Frame 1 on `fc-match`; bold/italic faces,
     // Lucide icons, notes watcher, and Hyprland reload socket (Linux) arm right after Frame 1 paints.
+    let initial_size = platform_load_window_size(cfg.path)
     let (omarchy, mac_appearance) = platform_desktop_open()
     let theme = theme_for_mode_with(cfg.theme, omarchy.theme)
     let app = Brouyon.new(move store, move cfg, move omarchy, move theme)
+    app.initial_window_size = initial_size
+    app.main_info.w = initial_size.w
+    app.main_info.h = initial_size.h
+    app.sync_sidebar_view_h()
     app.problem = move startup_problem
     app.enable_watchers = true
 
@@ -128,6 +133,11 @@ priv fn run_desktop() -> u8 needs {
     let watchers_armed = false
     let last_watch_poll_ns = 0u64
     let last_clock_ns = 0u64
+    let saved_win_w = (initial_size.w + 0.5).to_u64()
+    let saved_win_h = (initial_size.h + 0.5).to_u64()
+    let pending_win_w = saved_win_w
+    let pending_win_h = saved_win_h
+    let win_save_due_ns: Option<u64> = .None
 
     let r = ui.app.Runner.open<WinId, Msg>()
     r.set_quit_policy(.Ask)
@@ -260,6 +270,33 @@ priv fn run_desktop() -> u8 needs {
             }
         }
 
+        if is_macos() {
+            if clamp_window_size(app.main_info.w, app.main_info.h) is .Some(cur_sz) {
+                let cur_w = (cur_sz.w + 0.5).to_u64()
+                let cur_h = (cur_sz.h + 0.5).to_u64()
+                if cur_w != pending_win_w || cur_h != pending_win_h {
+                    pending_win_w = cur_w
+                    pending_win_h = cur_h
+                    if cur_w != saved_win_w || cur_h != saved_win_h {
+                        win_save_due_ns = .Some(now_after + WINDOW_SAVE_DELAY_NS)
+                    } else {
+                        win_save_due_ns = .None
+                    }
+                }
+                if win_save_due_ns is .Some(due) {
+                    if now_after >= due {
+                        platform_save_window_size(
+                            app.config.path,
+                            ui.Size { w: pending_win_w.to_f32(), h: pending_win_h.to_f32() },
+                        )
+                        saved_win_w = pending_win_w
+                        saved_win_h = pending_win_h
+                        win_save_due_ns = .None
+                    }
+                }
+            }
+        }
+
         if app.should_quit {
             r.request_quit()
             break
@@ -272,6 +309,12 @@ priv fn run_desktop() -> u8 needs {
     // Final safety flush before tearing down handles.
     if app.flush() is .Some(k) {
         k.consume()
+    }
+    if is_macos() && (pending_win_w != saved_win_w || pending_win_h != saved_win_h) {
+        platform_save_window_size(
+            app.config.path,
+            ui.Size { w: pending_win_w.to_f32(), h: pending_win_h.to_f32() },
+        )
     }
     if move notes_watcher is .Some(w) {
         FolderWatcher.close(move w)

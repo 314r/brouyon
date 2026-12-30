@@ -1,6 +1,10 @@
 namespace brouyon
 
 pub const BAR_HEIGHT_REM: f32 = 2.5
+pub const MAIN_DEFAULT_W: f32 = 1060.0
+pub const MAIN_DEFAULT_H: f32 = 760.0
+pub const MAIN_MIN_W: f32 = 480.0
+pub const MAIN_MIN_H: f32 = 320.0
 pub const SAVE_DELAY_NS: u64 = 400_000_000u64
 pub const COPIED_NOTICE_NS: u64 = 2_000_000_000u64
 pub const CHANGE_NOTICE_NS: u64 = 8_000_000_000u64
@@ -177,7 +181,8 @@ pub struct Brouyon {
     pub confirm: Option<Confirm> = .None
     pub shortcuts_open: bool = false
     pub settings: SettingsState = SettingsState.new()
-    pub main_info: ui.WindowInfo = ui.WindowInfo { w: 1060.0, h: 760.0, scale: 1.0, focused: false }
+    pub initial_window_size: ui.Size = ui.Size { w: MAIN_DEFAULT_W, h: MAIN_DEFAULT_H }
+    pub main_info: ui.WindowInfo = ui.WindowInfo { w: MAIN_DEFAULT_W, h: MAIN_DEFAULT_H, scale: 1.0, focused: false }
     pub has_had_focus: bool = false
     pub settings_info: ui.WindowInfo = ui.WindowInfo { w: 760.0, h: 560.0, scale: 1.0, focused: false }
     pub now_ns: u64 = 0u64
@@ -756,7 +761,7 @@ pub fn Brouyon.on(mut app: Brouyon, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let rem = app.rem_px()
             let sidebar_w = if app.is_narrow() { rem * 11.25 } else { rem * 20.0 }
             let ed_w = info.w - sidebar_w - 1.0
-            let ed_h = info.h - rem * BAR_HEIGHT_REM - 1.0
+            let ed_h = info.h - rem * BAR_HEIGHT_REM - 1.0 - platform_titlebar_inset()
             app.editor.set_paddings(rem * 1.5, rem * 1.25, rem * 1.5, rem * 1.25)
             app.editor.sync_metrics(ed_w, ed_h, rem * 0.875, rem * 1.4, app.editor.last_char_w)
             app.sync_sidebar_view_h()
@@ -1435,8 +1440,8 @@ pub fn declare_shell(app: Brouyon, mut sh: ui.app.Shell<WinId, Msg>) {
             "Brouyon",
             ui.app.WindowSpec {
                 kind: .Standard {
-                    initial_size: ui.Size { w: 1060.0, h: 760.0 }
-                    min: .Some(ui.Size { w: 480.0, h: 320.0 })
+                    initial_size: app.initial_window_size
+                    min: .Some(ui.Size { w: MAIN_MIN_W, h: MAIN_MIN_H })
                     close: .Ask
                 }
                 theme: ui_theme
