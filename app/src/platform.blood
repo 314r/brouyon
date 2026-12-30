@@ -9,6 +9,19 @@ pub fn is_macos() -> bool {
     std.os.target_os() == OS_MACOS
 }
 
+/// Height (in logical points) of AppKit's transparent full-size-content-view titlebar
+/// (`Toolbar.None`, where the close/minimize/zoom traffic lights sit at `topY = 9..23 pt`).
+pub const MAC_TITLEBAR_H: f32 = 32.0
+
+/// Top window inset to keep interactive header controls clear of macOS traffic lights.
+pub fn platform_titlebar_inset_for(macos: bool) -> f32 {
+    if macos { MAC_TITLEBAR_H } else { 0.0 }
+}
+
+pub fn platform_titlebar_inset() -> f32 {
+    platform_titlebar_inset_for(is_macos())
+}
+
 /// CoreText PostScript names for macOS's built-in Menlo monospace family.
 /// `pkg/ui` (`mac/metal_mac.m`) resolves slash-free specs via `kCTFontNameAttribute`,
 /// and Menlo natively includes `⌘`, `⌥`, `⇧`, `⌃`, `↩`, `⌫`, `↑`, `↓`, and `−`.

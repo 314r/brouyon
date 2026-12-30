@@ -55,4 +55,7 @@ test "shortcuts and settings copy adapt cleanly between Linux and macOS" {
     assert text_size_help_for(true).contains("⌘+")
     assert about_thanks_for(false).contains("wgpu-native")
     assert about_thanks_for(true).contains("Metal")
+
+    assert platform_titlebar_inset_for(false) == 0.0
+    assert platform_titlebar_inset_for(true) == MAC_TITLEBAR_H
 }

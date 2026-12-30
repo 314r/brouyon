@@ -297,7 +297,7 @@ pub fn Brouyon.sync_sidebar_view_h(mut app: Brouyon) {
     let rem = app.rem_px()
     let bar_h = rem * BAR_HEIGHT_REM
     let filter_h = if app.filter_open { rem * 2.65 + 1.0 } else { 0.0 }
-    let est = app.main_info.h - bar_h * 2.0 - 2.0 - filter_h
+    let est = app.main_info.h - bar_h * 2.0 - 2.0 - filter_h - platform_titlebar_inset()
     if est > rem * 3.25 {
         app.sidebar_view_h = est
     }
@@ -1619,12 +1619,17 @@ priv fn draw_sidebar(
     let t = ctx.theme
     let rem = ctx.rem
     let in_trash = app.selection.in_trash()
+    let titlebar_h = platform_titlebar_inset()
 
     v.col("sidebar", ui.Box {
         w: .Fixed { pt: sidebar_w }
         h: .Fill
         ..ui.Box.fill()
     }) { mut v =>
+        // Reserve macOS transparent titlebar (traffic lights + drag strip) above tabs.
+        if titlebar_h > 0.0 {
+            v.spacer("sidebar-titlebar", .Fill, .Fixed { pt: titlebar_h })
+        }
         // Top header: NOTES / TRASH tabs + Find + New note
         v.row("sidebar-header", ui.Box {
             w: .Fill
@@ -1771,7 +1776,7 @@ priv fn draw_sidebar(
             let max_title = if narrow { 14u64 } else { 24u64 }
             let max_prev = if narrow { 18u64 } else { 32u64 }
             let filter_h = if app.filter_open { rem * 2.65 + 1.0 } else { 0.0 }
-            let est_h = app.main_info.h - bar_h * 2.0 - 2.0 - filter_h
+            let est_h = app.main_info.h - bar_h * 2.0 - 2.0 - filter_h - titlebar_h
             let view_h = if app.sidebar_view_h > 20.0 {
                 app.sidebar_view_h
             } else if est_h > row_h {
@@ -1980,8 +1985,9 @@ priv fn draw_editor_pane(
         bg: .Some(ctx.theme.background)
         ..ui.Style.plain()
     })
+    let titlebar_h = platform_titlebar_inset()
     let est_w = app.main_info.w - sidebar_w - 1.0
-    let est_h = app.main_info.h - bar_h - 1.0
+    let est_h = app.main_info.h - bar_h - 1.0 - titlebar_h
 
     v.col("editor-pane", ui.Box {
         style: pane_st
@@ -1989,6 +1995,10 @@ priv fn draw_editor_pane(
         h: .Fill
         ..ui.Box.fill()
     }) { mut v =>
+        // Reserve macOS transparent titlebar strip so line 1 stays below the drag area.
+        if titlebar_h > 0.0 {
+            v.spacer("editor-titlebar", .Fill, .Fixed { pt: titlebar_h })
+        }
         // Custom Markdown editor filling all remaining height above status strip
         draw_editor(
             mut v,
