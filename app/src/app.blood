@@ -2302,8 +2302,9 @@ priv fn draw_shortcuts_dialog(
                 gap: rem * 0.375
                 ..ui.Box.hug()
             }) { mut v =>
+                let shortcuts = all_shortcuts()
                 for i in 0u64..13u64 {
-                    let pair = ALL_SHORTCUTS[i]
+                    let pair = shortcuts[i]
                     v.row_at("shortcut-row", i, ui.Box {
                         w: .Fill
                         h: .Hug

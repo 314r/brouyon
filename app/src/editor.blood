@@ -440,6 +440,26 @@ pub fn EditorState.delete_forward(mut ed: EditorState, word: bool) -> bool {
     ed.delete_range(cur, next, !word)
 }
 
+pub fn EditorState.delete_to_line_start(mut ed: EditorState) -> bool {
+    if ed.readonly { return false }
+    if ed.has_selection() {
+        return ed.delete_range(ed.sel_start, ed.sel_end, false)
+    }
+    let cur = ed.cursor()
+    if cur == 0u64 { return false }
+    let start = if !ed.visual_lines.is_empty() {
+        let idx = visual_line_index_for_offset(ed.visual_lines, cur)
+        ed.visual_lines[idx].start
+    } else {
+        logical_line_bounds(ed.text, cur).0
+    }
+    if cur > start {
+        ed.delete_range(start, cur, false)
+    } else {
+        false
+    }
+}
+
 // --- Movement & selection ----------------------------------------------------
 
 priv fn EditorState.move_to(mut ed: EditorState, target: u64, extend: bool, keep_x: bool) {
@@ -625,24 +645,61 @@ pub fn EditorState.handle_input(mut ed: EditorState, move ev: ui.InputEvent) -> 
     }
 }
 
-/// Returns `true` iff the editor handles `key` + `mods` directly; all other chords
-/// (e.g. `Ctrl+F`, `Ctrl+N`, `Ctrl+,`, `Ctrl+Shift+Backspace`, `Alt+Up/Down`, `Escape`)
+/// Returns `true` iff the editor handles `key` + `mods` directly on the given OS; all other chords
+/// (e.g. `Ctrl/⌘+F`, `Ctrl/⌘+N`, `Ctrl/⌘+,`, `Ctrl/⌘+Shift+Backspace`, `Alt/⌥+Up/Down`, `Escape`)
 /// return `false` so `v.on_input` yields `.Pass` and global `v.key(...)` shortcuts fire.
-pub fn editor_claims_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
-    if mods.opt || mods.ctrl {
+pub fn editor_claims_key_for(key: ui.KeyIn, mods: ui.Mods, macos: bool) -> bool {
+    if mods.ctrl {
         return false
     }
-    let ctrl = mods.cmd
+    let primary = mods.cmd
     let shift = mods.shift
+    let opt = mods.opt
+    if macos {
+        if opt && primary {
+            return false
+        }
+        if opt {
+            return match key {
+                .Left | .Right | .Backspace | .Delete => true
+                _ => false
+            }
+        }
+        return match key {
+            .Space => !primary
+            .Backspace | .Delete => !(primary && shift)
+            .Enter => !primary || !shift
+            .Tab => !primary && !shift
+            .Left | .Right | .Up | .Down | .Home | .End => true
+            .PageUp | .PageDown => !primary
+            .Char { ch } => {
+                if !primary { return false }
+                if !shift {
+                    ch == 'a' || ch == 'A'
+                        || ch == 'c' || ch == 'C'
+                        || ch == 'x' || ch == 'X'
+                        || ch == 'v' || ch == 'V'
+                        || ch == 'z' || ch == 'Z'
+                        || ch == 'y' || ch == 'Y'
+                } else {
+                    ch == 'z' || ch == 'Z'
+                }
+            }
+            _ => false
+        }
+    }
+    if opt {
+        return false
+    }
     match key {
-        .Space => !ctrl
-        .Backspace | .Delete => !(ctrl && shift)
-        .Enter => !ctrl || !shift
-        .Tab => !ctrl && !shift
+        .Space => !primary
+        .Backspace | .Delete => !(primary && shift)
+        .Enter => !primary || !shift
+        .Tab => !primary && !shift
         .Left | .Right | .Home | .End => true
-        .Up | .Down | .PageUp | .PageDown => !ctrl
+        .Up | .Down | .PageUp | .PageDown => !primary
         .Char { ch } => {
-            if !ctrl { return false }
+            if !primary { return false }
             if !shift {
                 ch == 'a' || ch == 'A'
                     || ch == 'c' || ch == 'C'
@@ -658,25 +715,58 @@ pub fn editor_claims_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
     }
 }
 
+pub fn editor_claims_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    editor_claims_key_for(key, mods, is_macos())
+}
+
 priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods) -> (bool, EditorAction) {
-    let ctrl = mods.cmd
+    ed.handle_key_for(key, mods, is_macos())
+}
+
+pub fn EditorState.handle_key_for(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods, macos: bool) -> (bool, EditorAction) {
+    let primary = mods.cmd
     let shift = mods.shift
     let opt = mods.opt
     let sup = mods.ctrl
-    if opt || sup {
+    if sup {
+        return (false, .None)
+    }
+    if macos && opt {
+        if primary {
+            return (false, .None)
+        }
+        return match key {
+            .Left => {
+                ed.move_horizontal(false, true, shift)
+                (true, .Activity)
+            }
+            .Right => {
+                ed.move_horizontal(true, true, shift)
+                (true, .Activity)
+            }
+            .Backspace => {
+                if ed.backspace(true) { (true, .Changed) } else { (true, .Activity) }
+            }
+            .Delete => {
+                if ed.delete_forward(true) { (true, .Changed) } else { (true, .Activity) }
+            }
+            _ => (false, .None)
+        }
+    }
+    if opt {
         return (false, .None)
     }
     match key {
         .Char { ch } => {
-            if !ctrl { return (false, .None) }
-            // Ctrl+A: Select all
+            if !primary { return (false, .None) }
+            // Ctrl/Cmd+A: Select all
             if ch == 'a' || ch == 'A' {
                 if !shift {
                     ed.select_all()
                     return (true, .Activity)
                 }
             }
-            // Ctrl+C: Copy selection (only when selection exists; otherwise let Ctrl+Shift+C or app handle)
+            // Ctrl/Cmd+C: Copy selection (only when selection exists; otherwise let Shift+C or app handle)
             if ch == 'c' || ch == 'C' {
                 if !shift {
                     if ed.has_selection() {
@@ -685,7 +775,7 @@ priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods
                     return (true, .Activity)
                 }
             }
-            // Ctrl+X: Cut selection
+            // Ctrl/Cmd+X: Cut selection
             if ch == 'x' || ch == 'X' {
                 if !shift && !ed.readonly && ed.has_selection() {
                     let clip = ed.selected_text()
@@ -694,14 +784,14 @@ priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods
                 }
                 if !shift { return (true, .Activity) }
             }
-            // Ctrl+V: Paste
+            // Ctrl/Cmd+V: Paste
             if ch == 'v' || ch == 'V' {
                 if !shift && !ed.readonly {
                     return (true, .RequestPaste)
                 }
                 if !shift { return (true, .Activity) }
             }
-            // Ctrl+Z / Ctrl+Shift+Z: Undo / Redo
+            // Ctrl/Cmd+Z / Shift+Z: Undo / Redo
             if ch == 'z' || ch == 'Z' {
                 if shift {
                     if ed.redo() { return (true, .Changed) }
@@ -710,7 +800,7 @@ priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods
                 if ed.undo() { return (true, .Changed) }
                 return (true, .Activity)
             }
-            // Ctrl+Y: Redo
+            // Ctrl/Cmd+Y: Redo
             if ch == 'y' || ch == 'Y' {
                 if !shift {
                     if ed.redo() { return (true, .Changed) }
@@ -720,50 +810,75 @@ priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods
             (false, .None)
         }
         .Space => {
-            if ctrl { return (false, .None) }
+            if primary { return (false, .None) }
             if ed.insert_text(" ", true) { (true, .Changed) } else { (true, .Activity) }
         }
         .Backspace => {
-            if ctrl && shift { return (false, .None) }
-            if ed.backspace(ctrl) { (true, .Changed) } else { (true, .Activity) }
+            if primary && shift { return (false, .None) }
+            if macos && primary {
+                if ed.delete_to_line_start() { (true, .Changed) } else { (true, .Activity) }
+            } else {
+                if ed.backspace(primary) { (true, .Changed) } else { (true, .Activity) }
+            }
         }
         .Delete => {
-            if ctrl && shift { return (false, .None) }
-            if ed.delete_forward(ctrl) { (true, .Changed) } else { (true, .Activity) }
+            if primary && shift { return (false, .None) }
+            let by_word = !macos && primary
+            if ed.delete_forward(by_word) { (true, .Changed) } else { (true, .Activity) }
         }
         .Enter => {
-            if ctrl && !shift {
+            if primary && !shift {
                 return (true, .ToggleTask)
             }
-            if !ctrl {
+            if !primary {
                 return (true, .PressEnter { shift })
             }
             (false, .None)
         }
         .Tab => {
-            if ctrl || shift { return (false, .None) }
+            if primary || shift { return (false, .None) }
             if ed.insert_text("\t", false) { (true, .Changed) } else { (true, .Activity) }
         }
         .Left => {
-            ed.move_horizontal(false, ctrl, shift)
+            if macos && primary {
+                ed.move_line_edge(false, shift)
+            } else {
+                ed.move_horizontal(false, primary, shift)
+            }
             (true, .Activity)
         }
         .Right => {
-            ed.move_horizontal(true, ctrl, shift)
+            if macos && primary {
+                ed.move_line_edge(true, shift)
+            } else {
+                ed.move_horizontal(true, primary, shift)
+            }
             (true, .Activity)
         }
         .Up => {
-            if ctrl { return (false, .None) }
+            if primary {
+                if macos {
+                    ed.move_to(0u64, shift, false)
+                    return (true, .Activity)
+                }
+                return (false, .None)
+            }
             ed.move_vertical(-1i64, shift)
             (true, .Activity)
         }
         .Down => {
-            if ctrl { return (false, .None) }
+            if primary {
+                if macos {
+                    ed.move_to(ed.text.len(), shift, false)
+                    return (true, .Activity)
+                }
+                return (false, .None)
+            }
             ed.move_vertical(1i64, shift)
             (true, .Activity)
         }
         .Home => {
-            if ctrl {
+            if primary {
                 ed.move_to(0u64, shift, false)
             } else {
                 ed.move_line_edge(false, shift)
@@ -771,7 +886,7 @@ priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods
             (true, .Activity)
         }
         .End => {
-            if ctrl {
+            if primary {
                 ed.move_to(ed.text.len(), shift, false)
             } else {
                 ed.move_line_edge(true, shift)
@@ -779,13 +894,13 @@ priv fn EditorState.handle_key(mut ed: EditorState, key: ui.KeyIn, mods: ui.Mods
             (true, .Activity)
         }
         .PageUp => {
-            if ctrl { return (false, .None) }
+            if primary { return (false, .None) }
             let rows = max_i64(1i64, floor_u64((ed.viewport_h - ed.pad_top - ed.pad_bottom) / ed.last_line_height).to_i64())
             ed.move_vertical(-rows, shift)
             (true, .Activity)
         }
         .PageDown => {
-            if ctrl { return (false, .None) }
+            if primary { return (false, .None) }
             let rows = max_i64(1i64, floor_u64((ed.viewport_h - ed.pad_top - ed.pad_bottom) / ed.last_line_height).to_i64())
             ed.move_vertical(rows, shift)
             (true, .Activity)

@@ -32,23 +32,80 @@ test "editor handles UTF-8 multi-byte boundaries safely" {
     assert ed.text == "café — 日語"
 }
 
-test "editor word navigation and Ctrl+Backspace / Ctrl+Delete" {
+test "editor Linux word navigation and Ctrl+Backspace / Ctrl+Delete" {
     let ed = EditorState.new("")
     ed.set_value("alpha beta gamma", true)
     ed.set_selected_range(16u64, 16u64)
-    let (_, _) = ed.handle_input(ui.InputEvent {
-        kind: .Key { key: .Left, repeat: false }
-        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
-        mods: mod_ctrl(), time_ns: 0u64
-    })
+
+    assert editor_claims_key_for(.Left, mod_ctrl(), false)
+    assert !editor_claims_key_for(.Left, mod_alt(), false)
+    assert !editor_claims_key_for(.Up, mod_ctrl(), false)
+
+    let (_, _) = ed.handle_key_for(.Left, mod_ctrl(), false)
     assert ed.cursor() == 11u64
-    let (_, act) = ed.handle_input(ui.InputEvent {
-        kind: .Key { key: .Backspace, repeat: false }
-        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
-        mods: mod_ctrl(), time_ns: 0u64
-    })
+    let (_, act) = ed.handle_key_for(.Backspace, mod_ctrl(), false)
     assert act == .Changed
     assert ed.text == "alpha gamma"
+
+    let (_, act_del) = ed.handle_key_for(.Delete, mod_ctrl(), false)
+    assert act_del == .Changed
+    assert ed.text == "alpha "
+}
+
+test "editor macOS navigation, Option word ops, and Command line/doc ops" {
+    let ed = EditorState.new("")
+    ed.set_value("alpha beta\ngamma delta", true)
+    ed.set_selected_range(22u64, 22u64)
+
+    // macOS claims Option+Left/Right/Backspace/Delete and Cmd+Arrows/Backspace,
+    // while passing Option+Up/Down (note stepping) and Shift+Cmd+Backspace (Trash).
+    assert editor_claims_key_for(.Left, mod_alt(), true)
+    assert editor_claims_key_for(.Right, mod_alt_shift(), true)
+    assert editor_claims_key_for(.Backspace, mod_alt(), true)
+    assert editor_claims_key_for(.Delete, mod_alt(), true)
+    assert editor_claims_key_for(.Left, mod_ctrl(), true)
+    assert editor_claims_key_for(.Up, mod_ctrl(), true)
+    assert editor_claims_key_for(.Down, mod_ctrl(), true)
+    assert editor_claims_key_for(.Backspace, mod_ctrl(), true)
+    assert !editor_claims_key_for(.Up, mod_alt(), true)
+    assert !editor_claims_key_for(.Down, mod_alt(), true)
+    assert !editor_claims_key_for(.Backspace, mod_ctrl_shift(), true)
+
+    // Option+Left jumps one word back ("delta" -> offset 17)
+    let (_, _) = ed.handle_key_for(.Left, mod_alt(), true)
+    assert ed.cursor() == 17u64
+
+    // Option+Shift+Right selects "delta"
+    let (_, _) = ed.handle_key_for(.Right, mod_alt_shift(), true)
+    assert ed.selected_text() == "delta"
+
+    // Cmd+Left jumps to start of line 2 (offset 11), Cmd+Right to end (offset 22)
+    let (_, _) = ed.handle_key_for(.Left, mod_ctrl(), true)
+    assert ed.cursor() == 11u64
+    let (_, _) = ed.handle_key_for(.Right, mod_ctrl(), true)
+    assert ed.cursor() == 22u64
+
+    // Option+Backspace deletes "delta"
+    let (_, act_word) = ed.handle_key_for(.Backspace, mod_alt(), true)
+    assert act_word == .Changed
+    assert ed.text == "alpha beta\ngamma "
+
+    // Cmd+Backspace deletes back to start of line 2 without removing previous newline
+    let (_, act_line) = ed.handle_key_for(.Backspace, mod_ctrl(), true)
+    assert act_line == .Changed
+    assert ed.text == "alpha beta\n"
+
+    // Cmd+Up jumps to start of note, Cmd+Down jumps to end
+    let (_, _) = ed.handle_key_for(.Up, mod_ctrl(), true)
+    assert ed.cursor() == 0u64
+    let (_, _) = ed.handle_key_for(.Down, mod_ctrl(), true)
+    assert ed.cursor() == ed.text.len()
+
+    // Option+Delete deletes forward word from start of note
+    let (_, _) = ed.handle_key_for(.Up, mod_ctrl(), true)
+    let (_, act_fwd) = ed.handle_key_for(.Delete, mod_alt(), true)
+    assert act_fwd == .Changed
+    assert ed.text == "beta\n"
 }
 
 test "editor readonly blocks typing and deletes but allows selection and copy" {

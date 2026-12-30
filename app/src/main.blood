@@ -35,6 +35,7 @@ priv fn run_main() -> u8 needs {
     let headless_out: Option<str> = .None
     let headless_sample = false
     let headless_settings = false
+    let headless_shortcuts = false
     let headless_light = false
     let i = 0u64
     while i < args.len() {
@@ -48,6 +49,8 @@ priv fn run_main() -> u8 needs {
             headless_sample = true
         } else if a == "--settings" {
             headless_settings = true
+        } else if a == "--shortcuts" {
+            headless_shortcuts = true
         } else if a == "--light" {
             headless_light = true
         }
@@ -55,7 +58,7 @@ priv fn run_main() -> u8 needs {
     }
 
     if headless_out is .Some(out_path) {
-        return run_headless_render(out_path, headless_sample, headless_settings, headless_light)
+        return run_headless_render(out_path, headless_sample, headless_settings, headless_shortcuts, headless_light)
     }
 
     run_desktop()
@@ -112,9 +115,9 @@ priv fn run_desktop() -> u8 needs {
         return 1u8
     }
 
-    // Open Omarchy desktop state without blocking Frame 1 on `fc-match`; bold/italic faces,
-    // Lucide icons, notes watcher, and Hyprland reload socket arm right after Frame 1 paints.
-    let omarchy = bloodarchy.DesktopState.open()
+    // Open desktop state without blocking Frame 1 on `fc-match`; bold/italic faces,
+    // Lucide icons, notes watcher, and Hyprland reload socket (Linux) arm right after Frame 1 paints.
+    let (omarchy, mac_appearance) = platform_desktop_open()
     let theme = theme_for_mode_with(cfg.theme, omarchy.theme)
     let app = Brouyon.new(move store, move cfg, move omarchy, move theme)
     app.problem = move startup_problem
@@ -175,10 +178,16 @@ priv fn run_desktop() -> u8 needs {
                     }
                 }
                 .OpenSystem { target } => {
-                    let _ = bloodarchy.open_with_system(target)
+                    match platform_open_with_system(target) {
+                        .Ok(_) => {}
+                        .Err(err) => {
+                            app.settings_problem = .Some(move err)
+                            dirty = true
+                        }
+                    }
                 }
                 .ChooseFolder => {
-                    match bloodarchy.choose_folder_dialog("Choose notes folder", app.config.notes_dir.path) {
+                    match platform_choose_folder_dialog("Choose notes folder", app.config.notes_dir.path) {
                         .Ok(.Some(chosen)) => {
                             if app.set_notes_dir_now(.Some(NotesDir.new(chosen))) {
                                 replace_watcher(mut notes_watcher, .Some(FolderWatcher.open(app.store.folders(), false)))
@@ -194,7 +203,7 @@ priv fn run_desktop() -> u8 needs {
                 }
                 .SyncIcons { win } => {
                     if win == .Main {
-                        if app.omarchy.load_fonts_once() {
+                        if platform_load_fonts_once(mut app.omarchy) {
                             r.set_fonts(app.omarchy.desktop.fonts.to_font_set())
                             dirty = true
                         }
@@ -215,11 +224,13 @@ priv fn run_desktop() -> u8 needs {
             }
         }
 
-        // Arm flat notes-folder watcher + Hyprland reload socket right after Turn 1 opens.
+        // Arm flat notes-folder watcher + Hyprland reload socket (Linux) right after Turn 1 opens.
         if !watchers_armed && app.enable_watchers && !app.should_quit {
             watchers_armed = true
             replace_watcher(mut notes_watcher, .Some(FolderWatcher.open(app.store.folders(), false)))
-            hypr.arm_once(app.omarchy.hypr_dir)
+            if !is_macos() {
+                hypr.arm_once(app.omarchy.hypr_dir)
+            }
             last_watch_poll_ns = now_after
         } else if watchers_armed && (now_after == 0u64 || now_after >= last_watch_poll_ns + WATCH_POLL_NS) {
             last_watch_poll_ns = now_after
@@ -231,7 +242,7 @@ priv fn run_desktop() -> u8 needs {
                 }
                 replace_watcher(mut notes_watcher, .Some(move w))
             }
-            let ch = app.omarchy.poll(hypr)
+            let ch = platform_desktop_poll(mut app.omarchy, hypr, mut mac_appearance)
             if ch.fonts_changed {
                 r.set_fonts(app.omarchy.desktop.fonts.to_font_set())
             }
@@ -276,6 +287,7 @@ priv fn run_headless_render(
     out_path: str,
     sample: bool,
     show_settings: bool,
+    show_shortcuts: bool,
     light_mode: bool,
 ) -> u8 needs {
     std.sys.Env,
@@ -294,9 +306,11 @@ priv fn run_headless_render(
     let cfg = Config.for_test(tmp_dir)
     cfg.theme = if light_mode { .Light } else { .Dark }
 
-    let omarchy = bloodarchy.DesktopState.open()
-    let _ = omarchy.load_fonts_once()
-    omarchy.corners = bloodarchy.Corners.from_rounding(6.0)
+    let (omarchy, _) = platform_desktop_open()
+    let _ = platform_load_fonts_once(mut omarchy)
+    if !is_macos() {
+        omarchy.corners = bloodarchy.Corners.from_rounding(6.0)
+    }
     let theme = if light_mode { flexoki_light() } else { bloodarchy.Theme.omarchy_default() }
 
     let sample_id: Option<str> = .None
@@ -322,6 +336,9 @@ priv fn run_headless_render(
     }
     if show_settings {
         app.settings.open = true
+    }
+    if show_shortcuts {
+        app.shortcuts_open = true
     }
 
     let r = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)

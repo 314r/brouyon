@@ -1,0 +1,293 @@
+namespace brouyon
+
+/// `std.os.target_os()` tags (`compiler/codegen/target_profile.blood`).
+pub const OS_LINUX: u8 = 0u8
+pub const OS_MACOS: u8 = 1u8
+
+/// Returns `true` when compiled for macOS.
+pub fn is_macos() -> bool {
+    std.os.target_os() == OS_MACOS
+}
+
+/// CoreText PostScript names for macOS's built-in Menlo monospace family.
+/// `pkg/ui` (`mac/metal_mac.m`) resolves slash-free specs via `kCTFontNameAttribute`,
+/// and Menlo natively includes `⌘`, `⌥`, `⇧`, `⌃`, `↩`, `⌫`, `↑`, `↓`, and `−`.
+pub fn macos_mono_fonts() -> bloodarchy.MonoFonts {
+    bloodarchy.MonoFonts {
+        regular: "Menlo-Regular"
+        bold: "Menlo-Bold"
+        italic: "Menlo-Italic"
+        bold_italic: "Menlo-BoldItalic"
+    }
+}
+
+/// Loads monospace font variants once per run.
+/// On Linux, delegates to Bloodarchy's `fc-match` lookup; on macOS, registers Menlo directly.
+pub fn platform_load_fonts_once(mut state: bloodarchy.DesktopState) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !is_macos() {
+        return state.load_fonts_once()
+    }
+    if state.fonts_loaded {
+        return false
+    }
+    state.fonts_loaded = true
+    state.desktop.fonts = macos_mono_fonts()
+    true
+}
+
+/// Parses the stdout of `defaults read -g AppleInterfaceStyle`.
+/// macOS outputs `"Dark"` in Dark Mode and removes the key in Light Mode.
+pub fn parse_macos_interface_style(stdout: str) -> bool {
+    stdout.trim() == "Dark"
+}
+
+/// Maps macOS Light/Dark appearance to Brouyon's bundled palettes.
+pub fn macos_system_theme(is_dark: bool) -> bloodarchy.Theme {
+    if is_dark {
+        bloodarchy.Theme.omarchy_default()
+    } else {
+        flexoki_light()
+    }
+}
+
+priv fn read_macos_is_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "defaults"
+        args: ["read", "-g", "AppleInterfaceStyle"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 2_000_000_000u64
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    parse_macos_interface_style(out.stdout)
+}
+
+priv fn stat_plist_stamp(path: str) -> bloodarchy.FileStamp needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return bloodarchy.FileStamp {}
+    }
+    bloodarchy.FileStamp {
+        exists: true
+        dev: st.dev
+        inode: st.inode
+        modified_ns: st.modified.ns
+        len: st.len
+    }
+}
+
+/// Lightweight stat-only watcher for macOS Light/Dark mode switches via
+/// `~/Library/Preferences/.GlobalPreferences.plist` (zero subprocesses while idle).
+pub struct MacAppearanceWatcher {
+    priv plist_path: str = ""
+    priv stamp: bloodarchy.FileStamp = bloodarchy.FileStamp {}
+    pub is_dark: bool = true
+}
+
+pub fn MacAppearanceWatcher.inactive() -> MacAppearanceWatcher {
+    MacAppearanceWatcher {}
+}
+
+pub fn MacAppearanceWatcher.open(home: str) -> MacAppearanceWatcher needs { std.sys.Fs, std.sys.Process } {
+    if !is_macos() {
+        return MacAppearanceWatcher.inactive()
+    }
+    let plist_path = if home.is_empty() {
+        ""
+    } else {
+        bloodarchy.path_join(home, "Library/Preferences/.GlobalPreferences.plist")
+    }
+    let stamp = if plist_path.is_empty() {
+        bloodarchy.FileStamp {}
+    } else {
+        stat_plist_stamp(plist_path)
+    }
+    let is_dark = read_macos_is_dark()
+    MacAppearanceWatcher { plist_path, stamp, is_dark }
+}
+
+/// Returns `true` when macOS switched between Light and Dark appearance since the last check.
+pub fn MacAppearanceWatcher.poll_changed(mut w: MacAppearanceWatcher) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if w.plist_path.is_empty() {
+        return false
+    }
+    let next_stamp = stat_plist_stamp(w.plist_path)
+    if next_stamp == w.stamp {
+        return false
+    }
+    w.stamp = next_stamp
+    let next_dark = read_macos_is_dark()
+    if next_dark != w.is_dark {
+        w.is_dark = next_dark
+        return true
+    }
+    false
+}
+
+/// Opens initial desktop state.
+/// On Linux, delegates to Bloodarchy (Omarchy + Hyprland).
+/// On macOS, uses macOS Light/Dark appearance and macOS rounded corners (`8pt`).
+pub fn platform_desktop_open() -> (bloodarchy.DesktopState, MacAppearanceWatcher) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+} {
+    if !is_macos() {
+        return (bloodarchy.DesktopState.open(), MacAppearanceWatcher.inactive())
+    }
+    let home = bloodarchy.home_dir()
+    let watcher = MacAppearanceWatcher.open(home)
+    let theme = macos_system_theme(watcher.is_dark)
+    let empty = bloodarchy.FileStamp {}
+    let state = bloodarchy.DesktopState {
+        home: home.clone()
+        paths: bloodarchy.OmarchyPaths.from_env()
+        snapshot: bloodarchy.OmarchySnapshot {
+            opaque_toggle: empty
+            glassy_toggle: empty
+            theme_colors: empty
+            theme_light: empty
+            theme_shell: empty
+            config_shell: empty
+            fontconfig: empty
+            legacy_colors: empty
+        }
+        hypr_dir: .None
+        desktop: bloodarchy.Desktop.default_val()
+        theme: move theme
+        corners: bloodarchy.Corners.from_rounding(8.0)
+        fonts_loaded: false
+    }
+    (move state, move watcher)
+}
+
+/// Polls live desktop changes.
+/// On Linux, delegates to Bloodarchy; on macOS, watches `.GlobalPreferences.plist`.
+pub fn platform_desktop_poll(
+    mut state: bloodarchy.DesktopState,
+    hypr: bloodarchy.HyprlandWatcher,
+    mut mac_appearance: MacAppearanceWatcher,
+) -> bloodarchy.LiveChanges needs { std.sys.Fs, std.sys.Process, std.sys.Unix } {
+    if !is_macos() {
+        return state.poll(hypr)
+    }
+    let changes = bloodarchy.LiveChanges {}
+    if mac_appearance.poll_changed() {
+        let next_theme = macos_system_theme(mac_appearance.is_dark)
+        if next_theme != state.theme {
+            state.theme = move next_theme
+            changes.theme_changed = true
+        }
+    }
+    changes
+}
+
+/// Opens a folder or URL with the platform default handler (`xdg-open` on Linux, `open` on macOS).
+pub fn platform_open_with_system(target: str) -> Result<(), str> needs { std.sys.Process } {
+    if !is_macos() {
+        return bloodarchy.open_with_system(target)
+    }
+    let cmd = std.sys.Command {
+        program: "open"
+        args: [target.clone()]
+        cwd: ""
+        stdout: .Null
+        stderr: .Capture
+        timeout_ns: 5_000_000_000u64
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("open failed: ${bloodarchy.io_kind_label(kind)}")
+        std.sys.Nonzero { .. } => .Err("open exited with an error")
+    }
+}
+
+/// Normalizes stdout returned by `osascript`'s `POSIX path of (choose folder ...)`,
+/// stripping any trailing slash while preserving `"/"`.
+pub fn normalize_osascript_folder_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(bloodarchy.trim_trailing_slashes(trimmed))
+    }
+}
+
+/// Returns `true` when `osascript` failed only because the user dismissed the dialog (`-128`).
+pub fn is_osascript_cancel(stderr: str) -> bool {
+    stderr.contains("(-128)") || stderr.contains("User canceled")
+}
+
+priv fn is_existing_directory(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Opens the native folder picker (`zenity` on Linux, StandardAdditions `choose folder` via
+/// `osascript` on macOS). Arguments are passed exclusively via `on run argv` (no interpolation).
+pub fn platform_choose_folder_dialog(title: str, initial_dir: str) -> Result<Option<str>, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if !is_macos() {
+        return bloodarchy.choose_folder_dialog(title, initial_dir)
+    }
+    let dialog_title = if title.is_empty() { "Choose folder" } else { title }
+    let args: Vec<str> = if is_existing_directory(initial_dir) {
+        [
+            "-e"
+            "on run argv\nactivate\nreturn POSIX path of (choose folder with prompt (item 1 of argv) default location (POSIX file (item 2 of argv)))\nend run"
+            "--"
+            dialog_title.clone()
+            initial_dir.clone()
+        ]
+    } else {
+        [
+            "-e"
+            "on run argv\nactivate\nreturn POSIX path of (choose folder with prompt (item 1 of argv))\nend run"
+            "--"
+            dialog_title.clone()
+        ]
+    }
+    let cmd = std.sys.Command {
+        program: "osascript"
+        args: move args
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(normalize_osascript_folder_path(out.stdout))
+    } catch {
+        std.sys.Nonzero { output } => {
+            if is_osascript_cancel(output.stderr) {
+                .Ok(.None)
+            } else {
+                let detail = output.stderr.trim()
+                if detail.is_empty() {
+                    .Err("Couldn't open folder picker (osascript)")
+                } else {
+                    .Err("Couldn't open folder picker (osascript): ${detail}")
+                }
+            }
+        }
+        std.sys.IoError { kind, .. } => {
+            .Err("Couldn't open folder picker (osascript): ${bloodarchy.io_kind_label(kind)}")
+        }
+    }
+}

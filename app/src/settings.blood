@@ -2,15 +2,34 @@ namespace brouyon
 
 pub const IDLE_MINUTES: [f64; 8] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0]
 
-const THEME_HELP: str = "Omarchy follows the current desktop theme and its changes. Light and Dark only set the colours: window transparency, the corners, the font and the text size still follow the desktop."
+const THEME_HELP_LINUX: str = "Omarchy follows the current desktop theme and its changes. Light and Dark only set the colours: window transparency, the corners, the font and the text size still follow the desktop."
+const THEME_HELP_MACOS: str = "System follows macOS between light and dark as it changes. Light and Dark stay put."
 
-const TEXT_SIZE_HELP: str = "Scales the desktop's text size throughout Brouyon. In the main window, Ctrl+Plus, Ctrl+Minus and Ctrl+0 do the same."
+const TEXT_SIZE_HELP_LINUX: str = "Scales the desktop's text size throughout Brouyon. In the main window, Ctrl+Plus, Ctrl+Minus and Ctrl+0 do the same."
+const TEXT_SIZE_HELP_MACOS: str = "Scales the text throughout Brouyon. In the main window, ⌘+, ⌘− and ⌘0 do the same."
 
 const FOLDER_HELP: str = "Each note is a Markdown file in this folder, named after the moment it was begun, and the trash is its .trash folder. Notes already written stay where they are when you choose another folder."
 
 const IDLE_HELP: str = "When nothing is typed or clicked for this long, Brouyon saves the note and puts a blank one in its place, as when it opens."
 
-const ABOUT_THANKS: str = "Blood and pkg/ui by Anomaly for the language and GPU interface, wgpu-native for Vulkan rendering, Bloodarchy and Omarchy for the desktop theme and controls (inspired by gpui-omarchy by Jason Lee), Flexoki by Steph Ango and Tokyo Night by Enkia for the Light and Dark colours, Blood pkg/md for the Markdown, and Lucide for the icons."
+const ABOUT_THANKS_LINUX: str = "Blood and pkg/ui by Anomaly for the language and GPU interface, wgpu-native for Vulkan rendering, Bloodarchy and Omarchy for the desktop theme and controls (inspired by gpui-omarchy by Jason Lee), Flexoki by Steph Ango and Tokyo Night by Enkia for the Light and Dark colours, Blood pkg/md for the Markdown, and Lucide for the icons."
+const ABOUT_THANKS_MACOS: str = "Blood and pkg/ui by Anomaly for the language and Metal GPU interface, Bloodarchy and Omarchy for the controls and theme palette (inspired by gpui-omarchy by Jason Lee), Flexoki by Steph Ango and Tokyo Night by Enkia for the Light and Dark colours, Blood pkg/md for the Markdown, and Lucide for the icons."
+
+pub fn theme_mode_labels_for(macos: bool) -> [str; 3] {
+    if macos { ["System", "Light", "Dark"] } else { ["Omarchy", "Light", "Dark"] }
+}
+
+pub fn theme_help_for(macos: bool) -> str {
+    if macos { THEME_HELP_MACOS } else { THEME_HELP_LINUX }
+}
+
+pub fn text_size_help_for(macos: bool) -> str {
+    if macos { TEXT_SIZE_HELP_MACOS } else { TEXT_SIZE_HELP_LINUX }
+}
+
+pub fn about_thanks_for(macos: bool) -> str {
+    if macos { ABOUT_THANKS_MACOS } else { ABOUT_THANKS_LINUX }
+}
 
 @derive(Copy, Eq, Show)
 pub enum SettingsSection {
@@ -338,8 +357,10 @@ priv fn draw_appearance_page(app: Brouyon, mut v: ui.View<Msg>, ctx: bloodarchy.
         .Dark => 2u64
     }
 
-    bloodarchy.section(mut v, "sec-theme", "THEME", THEME_HELP, ctx) { mut v =>
-        bloodarchy.segmented(mut v, "theme-row", ["Omarchy", "Light", "Dark"], theme_idx, ctx, { idx =>
+    let mac = is_macos()
+    let theme_labels = theme_mode_labels_for(mac)
+    bloodarchy.section(mut v, "sec-theme", "THEME", theme_help_for(mac), ctx) { mut v =>
+        bloodarchy.segmented(mut v, "theme-row", theme_labels, theme_idx, ctx, { idx =>
             let mode = if idx == 0u64 {
                 ThemeMode.Omarchy
             } else if idx == 1u64 {
@@ -352,7 +373,7 @@ priv fn draw_appearance_page(app: Brouyon, mut v: ui.View<Msg>, ctx: bloodarchy.
     }
 
     let pct = app.config.text_percent
-    bloodarchy.section(mut v, "sec-text-size", "TEXT SIZE", TEXT_SIZE_HELP, ctx) { mut v =>
+    bloodarchy.section(mut v, "sec-text-size", "TEXT SIZE", text_size_help_for(mac), ctx) { mut v =>
         v.row("text-size-row", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.375, ..ui.Box.hug() }) { mut v =>
             bloodarchy.button(
                 mut v, "text-smaller", "−",
@@ -442,5 +463,5 @@ priv fn draw_about_page(mut v: ui.View<Msg>, ctx: bloodarchy.Context) {
         }
     }
 
-    bloodarchy.section(mut v, "sec-thanks", "THANKS TO", ABOUT_THANKS, ctx) { mut _v => }
+    bloodarchy.section(mut v, "sec-thanks", "THANKS TO", about_thanks_for(is_macos()), ctx) { mut _v => }
 }

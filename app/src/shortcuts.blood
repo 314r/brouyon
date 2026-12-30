@@ -1,13 +1,14 @@
 namespace brouyon
 
-/// Linux modifier helpers for `pkg/ui`.
-/// Per `pkg/ui/linux/AGENTS.md`, Linux `Ctrl` maps to `ui.Mods.cmd`,
-/// `Alt` maps to `ui.Mods.opt`, `Shift` maps to `ui.Mods.shift`,
-/// and `Super` maps to `ui.Mods.ctrl`.
+/// Modifier helpers for `pkg/ui`.
+/// `ui.Mods.cmd` maps to `Ctrl` on Linux and `⌘ Command` on macOS,
+/// `ui.Mods.opt` maps to `Alt` on Linux and `⌥ Option` on macOS,
+/// `ui.Mods.shift` maps to `Shift`, and `ui.Mods.ctrl` maps to `Super` / `⌃ Control`.
 pub fn mod_none() -> ui.Mods { ui.Mods {} }
 pub fn mod_ctrl() -> ui.Mods { ui.Mods { cmd: true } }
 pub fn mod_ctrl_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
 pub fn mod_alt() -> ui.Mods { ui.Mods { opt: true } }
+pub fn mod_alt_shift() -> ui.Mods { ui.Mods { opt: true, shift: true } }
 pub fn mod_shift() -> ui.Mods { ui.Mods { shift: true } }
 
 pub const SHORTCUT_NEW_NOTE: str = "Ctrl+N"
@@ -24,7 +25,7 @@ pub const SHORTCUT_TEXT_SIZE: str = "Ctrl+Plus, Ctrl+Minus, Ctrl+0"
 pub const SHORTCUT_HELP: str = "F1"
 pub const SHORTCUT_QUIT: str = "Ctrl+Q"
 
-pub const ALL_SHORTCUTS: [(str, str); 13] = [
+pub const ALL_SHORTCUTS_LINUX: [(str, str); 13] = [
     (SHORTCUT_NEW_NOTE, "New note")
     (SHORTCUT_FIND_NOTE, "Find a note")
     (SHORTCUT_PREV_NEXT, "Previous / next note")
@@ -39,3 +40,29 @@ pub const ALL_SHORTCUTS: [(str, str); 13] = [
     (SHORTCUT_HELP, "These shortcuts")
     (SHORTCUT_QUIT, "Quit")
 ]
+
+pub const ALL_SHORTCUTS_MACOS: [(str, str); 13] = [
+    ("⌘N", "New note")
+    ("⌘F", "Find a note")
+    ("⌥↑ / ⌥↓", "Previous / next note")
+    ("⌘↩", "Tick a task")
+    ("⇧⌘C", "Copy the note")
+    ("⇧⌘⌫", "Move to Trash")
+    ("⇧⌘T", "Switch between Notes and Trash")
+    (SHORTCUT_ESCAPE, "Stop finding, or leave the Trash")
+    ("⌘Z / ⇧⌘Z", "Undo / redo")
+    ("⌘,", "Settings")
+    ("⌘+, ⌘−, ⌘0", "Text size")
+    ("⌘/ or F1", "These shortcuts")
+    ("⌘Q", "Quit")
+]
+
+pub const ALL_SHORTCUTS: [(str, str); 13] = ALL_SHORTCUTS_LINUX
+
+pub fn all_shortcuts_for(macos: bool) -> [(str, str); 13] {
+    if macos { ALL_SHORTCUTS_MACOS } else { ALL_SHORTCUTS_LINUX }
+}
+
+pub fn all_shortcuts() -> [(str, str); 13] {
+    all_shortcuts_for(is_macos())
+}

@@ -1,0 +1,58 @@
+namespace brouyon
+
+test "macos_mono_fonts registers all four Menlo PostScript faces" {
+    let fonts = macos_mono_fonts()
+    assert !fonts.is_empty()
+    assert fonts.regular == "Menlo-Regular"
+    assert fonts.bold == "Menlo-Bold"
+    assert fonts.italic == "Menlo-Italic"
+    assert fonts.bold_italic == "Menlo-BoldItalic"
+
+    let fs = fonts.to_font_set()
+    assert fs.len() == 4u64
+}
+
+test "macos appearance parsing maps Dark and Light modes to bundled themes" {
+    assert parse_macos_interface_style("Dark\n")
+    assert parse_macos_interface_style("  Dark  ")
+    assert !parse_macos_interface_style("")
+    assert !parse_macos_interface_style("Light\n")
+
+    assert macos_system_theme(true) == bloodarchy.Theme.omarchy_default()
+    assert macos_system_theme(false) == flexoki_light()
+}
+
+test "osascript folder path normalization and cancel detection" {
+    assert normalize_osascript_folder_path("/Users/pierre/Notes/\n") == .Some("/Users/pierre/Notes")
+    assert normalize_osascript_folder_path("/Users/pierre/My Notes///\n") == .Some("/Users/pierre/My Notes")
+    assert normalize_osascript_folder_path("/\n") == .Some("/")
+    assert normalize_osascript_folder_path("   \n") is .None
+
+    assert is_osascript_cancel("execution error: User canceled. (-128)\n")
+    assert is_osascript_cancel("User canceled")
+    assert !is_osascript_cancel("execution error: File wasn't found. (-43)\n")
+}
+
+test "shortcuts and settings copy adapt cleanly between Linux and macOS" {
+    let linux_sc = all_shortcuts_for(false)
+    let mac_sc = all_shortcuts_for(true)
+    assert linux_sc[0u64].0 == "Ctrl+N"
+    assert mac_sc[0u64].0 == "⌘N"
+    assert linux_sc[2u64].0 == "Alt+↑ / Alt+↓"
+    assert mac_sc[2u64].0 == "⌥↑ / ⌥↓"
+    assert linux_sc[5u64].0 == "Ctrl+Shift+Backspace"
+    assert mac_sc[5u64].0 == "⇧⌘⌫"
+    assert linux_sc[11u64].0 == "F1"
+    assert mac_sc[11u64].0 == "⌘/ or F1"
+
+    let linux_modes = theme_mode_labels_for(false)
+    let mac_modes = theme_mode_labels_for(true)
+    assert linux_modes[0u64] == "Omarchy"
+    assert mac_modes[0u64] == "System"
+    assert theme_help_for(false).contains("Omarchy")
+    assert theme_help_for(true).contains("macOS")
+    assert text_size_help_for(false).contains("Ctrl+Plus")
+    assert text_size_help_for(true).contains("⌘+")
+    assert about_thanks_for(false).contains("wgpu-native")
+    assert about_thanks_for(true).contains("Metal")
+}
