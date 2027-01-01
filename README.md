@@ -50,7 +50,7 @@ Brouyon opens straight to a blank note with the cursor ready to go — no "new n
 
 ## ⚡ Installation
 
-On Omarchy (or Arch Linux), install [Blood](https://github.com/anomalyco/blood) `v0.0.26` in `~/.blood/bin`, then run:
+On Omarchy (or Arch Linux), install [Blood](https://github.com/anomalyco/blood) `v0.0.30` in `~/.blood/bin`, then run:
 
 ```bash
 sudo pacman -S --needed base-devel clang git wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig vulkan-icd-loader zenity xdg-utils

@@ -7,10 +7,8 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 dev=/tmp/brouyon-dev
 
-# WORKAROUND(anomalyco/blood#5959): Blood v0.0.26 requires wgpu-native under /usr
-# or /usr/local for external .Blood pkg/ui builds on Linux. Once #5959 is fixed,
-# this can fall back to BLOOD_CC="$PWD/bin/wgpu-clang" for user-local prefixes
-# while keeping the post-build stub renderer check.
+# On Linux, pkg/ui searches /usr and /usr/local automatically, or uses a rootless
+# wgpu-native v29 prefix via BLOOD_CC="$prefix/bin/wgpu-clang" (Blood pkg/ui/README.md).
 has_wgpu_headers() {
     for inc in /usr/local/include /usr/include; do
         if [ -f "$inc/webgpu/webgpu.h" ] && [ -f "$inc/webgpu/wgpu.h" ]; then
@@ -30,10 +28,19 @@ has_wgpu_lib() {
 }
 
 if [ "$(uname -s)" = Linux ] && [ -z "${BLOOD_CC:-}" ] && { ! has_wgpu_headers || ! has_wgpu_lib; }; then
-    echo "error: wgpu-native v29 not found under /usr or /usr/local" >&2
-    echo "  (need include/webgpu/{webgpu.h,wgpu.h} and lib/libwgpu_native.so)." >&2
-    echo "Run ./bin/install-wgpu to install wgpu-native v29.0.1.1 (or ./bin/install on Arch/Omarchy)." >&2
-    exit 1
+    prefix="${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}"
+    if [ -x "$prefix/bin/wgpu-clang" ] && \
+       [ -f "$prefix/include/webgpu/webgpu.h" ] && \
+       [ -f "$prefix/include/webgpu/wgpu.h" ] && \
+       { [ -f "$prefix/lib/libwgpu_native.so" ] || [ -f "$prefix/lib/libwgpu_native.a" ]; }; then
+        export BLOOD_CC="$prefix/bin/wgpu-clang"
+    else
+        echo "error: wgpu-native v29 not found under /usr, /usr/local, or $prefix" >&2
+        echo "  (need include/webgpu/{webgpu.h,wgpu.h} and lib/libwgpu_native.so)." >&2
+        echo "Run ./bin/install-wgpu (or ./bin/install on Arch/Omarchy), or unpack wgpu-native" >&2
+        echo "under $prefix and install bin/wgpu-clang at $prefix/bin/wgpu-clang." >&2
+        exit 1
+    fi
 fi
 
 mkdir -p target
@@ -42,7 +49,7 @@ blood build brouyon.main -o target/brouyon-dev
 if [ "$(uname -s)" = Linux ] && grep -aFq "ui linux: built without the wgpu-native" target/brouyon-dev; then
     rm -f target/brouyon-dev
     echo "error: target/brouyon-dev was built without the wgpu-native v29 renderer." >&2
-    echo "Run ./bin/install-wgpu to install wgpu-native v29.0.1.1 under /usr or /usr/local and rebuild." >&2
+    echo "Install wgpu-native v29.0.1.1 via ./bin/install-wgpu or $HOME/.local/wgpu-native/bin/wgpu-clang and rebuild." >&2
     exit 1
 fi
 

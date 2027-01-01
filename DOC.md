@@ -137,19 +137,19 @@ copy_as = "markdown"
 
 ## Development
 
-Brouyon is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) using
+Brouyon is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.30`) using
 `pkg/ui` (backed by [wgpu-native](https://github.com/gfx-rs/wgpu-native) `v29` on Vulkan,
 FreeType, HarfBuzz and Fontconfig) and [Bloodarchy](https://github.com/314r/bloodarchy)
 for Omarchy desktop integration, icons and controls.
 
 ### Workspace setup
 
-Install Blood `v0.0.26` (`~/.blood/bin/blood`), then install `wgpu-native` `v29.0.1.1`
-(which `pkg/ui` searches under `/usr` and `/usr/local` automatically; until
-`anomalyco/blood#5959` allows user-local `BLOOD_CC` include prefixes for external
-`.Blood` packages, `bin/wgpu-clang` only applies to local `pkg/ui` workspace builds)
-and fetch the locked dependencies (`ui`, `ui.app`, `ui.tokens`, `md`, `toml`, `watch`,
-`time`, `verify`, and `bloodarchy` from GitHub):
+Install Blood `v0.0.30` (`~/.blood/bin/blood`), then install `wgpu-native` `v29.0.1.1`
+(either under `/usr` or `/usr/local` via `./bin/install-wgpu`, which `pkg/ui` searches
+automatically, or unpacked rootlessly under a prefix such as `~/.local/wgpu-native` with
+`bin/wgpu-clang` installed at `$prefix/bin/wgpu-clang` as documented in Blood's
+`pkg/ui/README.md`) and fetch the locked dependencies (`ui`, `ui.app`, `ui.tokens`, `md`,
+`toml`, `watch`, `time`, `verify`, and `bloodarchy` from GitHub):
 
 ```sh
 ./bin/install-wgpu
@@ -213,6 +213,6 @@ and registered in `UPSTREAM_WORKAROUNDS` inside `tools/lint`:
 - **`./tools/lint --check-upstream`** (also run weekly by `.github/workflows/upstream-workarounds.yml`)
   queries GitHub and fails as soon as a tracked issue is closed.
 
-| Upstream issue | Last verified | Find all sites | How to verify fixed & clean up |
-|---|---|---|---|
-| [anomalyco/blood#5959](https://github.com/anomalyco/blood/issues/5959) | Blood `v0.0.26` | `git grep 'WORKAROUND(anomalyco/blood#5959)'` | Without `wgpu-native` in `/usr` or `/usr/local`, run `BLOOD_CC="$PWD/bin/wgpu-clang" blood build brouyon.main -o /tmp/brouyon-test` against `~/.local/wgpu-native`. Once it links `libwgpu_native.so`, let `bin/build` and `bin/dev` fall back to `bin/wgpu-clang` (keep the post-build stub check; keep `pkgbuild/wgpu-native` only while Arch `extra` does not package `wgpu-native>=29`). |
+There are currently no active tracked workarounds (`anomalyco/blood#13452` documented
+placing `wgpu-clang` at `$prefix/bin/wgpu-clang` so Blood `v0.0.30` accepts rootless
+`wgpu-native` prefixes for external `.Blood` packages).

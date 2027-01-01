@@ -10,7 +10,7 @@ allow = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BlueOak-1.0.0"
 # stdlib and pkg/ui/linux include Unicode tables, Zmij, Dragonbox, FDLIBM, Zstandard/libdeflate,
 # wayland-protocols, and wlr-protocols stubs.
 name = "Blood"
-version = "0.0.26"
+version = "0.0.30"
 source = "https://github.com/anomalyco/blood"
 spdx = "MIT AND Apache-2.0 WITH LLVM-exception AND BSD-3-Clause AND HPND-sell-variant AND Unicode-3.0 AND LicenseRef-FDLIBM"
 files = [
@@ -31,7 +31,7 @@ paths = ["app/package.blood", "package.lock"]
 [[component]]
 # Embedded 24x24 stroke SVG icons shipped via Bloodarchy's IconAtlas (with Feather-derived icons under MIT).
 name = "Lucide"
-version = "1.96.0"
+version = "1.98.0"
 source = "https://lucide.dev"
 spdx = "ISC AND MIT"
 files = ["LICENSES/ISC-lucide.txt"]

@@ -73,7 +73,7 @@ priv fn refresh_clock(mut app: Brouyon) needs { std.sys.Clock } {
     app.now_dt = std.time.at_offset(wall, off)
 }
 
-priv fn replace_watcher(mut slot: Option<FolderWatcher>, move next: Option<FolderWatcher>) needs { std.sys.Fs } {
+priv fn replace_watcher(mut slot: Option<FolderWatcher>, move next: Option<FolderWatcher>) needs { std.os.Libc, std.sys.Fs } {
     let prev = std.mem.replace(mut slot, move next)
     if move prev is .Some(w) {
         FolderWatcher.close(move w)

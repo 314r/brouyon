@@ -25,14 +25,12 @@ jobs:
           sudo apt-get install -y \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libxkbcommon-dev libxcb1-dev libxcb-randr0-dev pkg-config unzip
-      - uses: anomalyco/blood/.github/actions/install-clang-23@v0.0.26
+      - uses: anomalyco/blood/.github/actions/install-clang-23@v0.0.30
       - name: Point clang at clang-23
         run: sudo ln -sf "$(command -v clang-23)" /usr/local/bin/clang
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
         with:
-          version: "0.0.26"
-      # WORKAROUND(anomalyco/blood#5959): installs wgpu-native under /usr/local until
-      # Blood allows user-local BLOOD_CC prefixes for external .Blood pkg/ui builds.
+          version: "0.0.30"
       - name: Install wgpu-native v29.0.1.1
         run: ./bin/install-wgpu
       - name: Fetch Blood packages

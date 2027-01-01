@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep {
             name: "bloodarchy"
-            source: .Git { url: "https://github.com/314r/bloodarchy.git", rev: "34d42789e9e1236fa063e7fdadc710845b0e14a5" }
+            source: .Git { url: "https://github.com/314r/bloodarchy.git", rev: "3d247e1acc2c0836d24ff05967101ba1e290b34c" }
             caps: [.Env, .Fs, .Net, .Process]
             allow_ffi: true
         }

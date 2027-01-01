@@ -20,9 +20,7 @@ NOT_OURS_FILES = {"package.lock", "THIRD-PARTY-LICENSES.txt", "tools/lint"}
 # last verified needed. When bumping Blood in workspace.blood, tools/lint fails until the
 # upstream issue is re-checked and every matching WORKAROUND(<issue>) site is either
 # removed or re-verified. Run `./tools/lint --check-upstream` to query GitHub issue state.
-UPSTREAM_WORKAROUNDS = (
-    ("anomalyco/blood#5959", "0.0.26"),
-)
+UPSTREAM_WORKAROUNDS = ()
 
 
 def tracked():

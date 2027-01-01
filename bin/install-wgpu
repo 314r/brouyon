@@ -1,9 +1,4 @@
 #!/bin/sh
-# WORKAROUND(anomalyco/blood#5959): Blood v0.0.26 rejects user-local BLOOD_CC
-# include paths for external .Blood packages, so pkg/ui needs wgpu-native v29
-# under /usr or /usr/local. Once #5959 is fixed, re-evaluate whether non-Arch
-# dev builds can drop system installation in favor of bin/wgpu-clang.
-#
 # Installs wgpu-native v29.0.1.1 (needed by Blood's pkg/ui on Linux).
 # On Arch/Omarchy, installs a pacman-tracked wgpu-native-bin package under /usr.
 # On other Linux distros, downloads and SHA-256-verifies the official release

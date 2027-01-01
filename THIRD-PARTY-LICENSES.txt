@@ -8,12 +8,12 @@ The source of every component, MPL-2.0 ones included, is available from the addr
 
 VENDORED COMPONENTS
 
-Blood 0.0.26
+Blood 0.0.30
 Source: https://github.com/anomalyco/blood
 In this repository: package.lock
 SPDX: MIT AND Apache-2.0 WITH LLVM-exception AND BSD-3-Clause AND HPND-sell-variant AND Unicode-3.0 AND LicenseRef-FDLIBM
 Selected: Apache-2.0 WITH LLVM-exception AND BSD-3-Clause AND HPND-sell-variant AND LicenseRef-FDLIBM AND MIT AND Unicode-3.0
-Texts: 0920dac6e3c806e9d752e8ce3a78fa1b67db77ad0dd921880f85cd349963d9d5 b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021 e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96
+Texts: 0be1dcd249c70068ec305d9ce9412d53a1934e66acb0cf0da09eec11f6a68f50 b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021 e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96
 
 Bloodarchy
 Source: https://github.com/314r/bloodarchy
@@ -22,7 +22,7 @@ SPDX: MIT
 Selected: MIT
 Texts: 0444671990b3c8e94b2d50b16ea85057be773e8f7bb27de7db6ba823980a05a2
 
-Lucide 1.96.0
+Lucide 1.98.0
 Source: https://lucide.dev
 In this repository: app/src/main.blood
 SPDX: ISC AND MIT
@@ -68,9 +68,9 @@ SOFTWARE.
 
 
 ========================================================================
-Text SHA256: 0920dac6e3c806e9d752e8ce3a78fa1b67db77ad0dd921880f85cd349963d9d5
+Text SHA256: 0be1dcd249c70068ec305d9ce9412d53a1934e66acb0cf0da09eec11f6a68f50
 Covers:
-  Blood 0.0.26: LICENSES/THIRD-PARTY-NOTICES-blood.md
+  Blood 0.0.30: LICENSES/THIRD-PARTY-NOTICES-blood.md
 
 # Third-Party Notices
 
@@ -84,6 +84,7 @@ Unicode character data and property tables used by `std/unicode.blood`, `std/uni
 `std/url/idna/data.blood`, and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
 Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt)
 (copied into each packaged tool release archive).
+This notice also covers the normalization tables in `std/text/norm_data.blood`.
 
 ## notcurses — Apache License 2.0
 
@@ -303,7 +304,9 @@ tests in `sourcegraph/zoekt/index/*_test.go` using fresh synthetic data.
 The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
 (`xdg-shell-client-protocol.h`, `xdg-shell-protocol.c`,
 `xdg-decoration-unstable-v1-client-protocol.h`, `xdg-decoration-unstable-v1-protocol.c`,
-`cursor-shape-v1-client-protocol.h`, and `cursor-shape-v1-protocol.c`) are produced from
+`cursor-shape-v1-client-protocol.h`, `cursor-shape-v1-protocol.c`,
+`viewporter-client-protocol.h`, `viewporter-protocol.c`,
+`fractional-scale-v1-client-protocol.h`, and `fractional-scale-v1-protocol.c`) are produced from
 upstream `wayland-protocols` XML definitions and retain their upstream MIT headers.
 
 - `xdg-shell`: Copyright © 2008-2013 Kristian Høgsberg; Copyright © 2013 Rafael Antognolli;
@@ -311,6 +314,8 @@ upstream `wayland-protocols` XML definitions and retain their upstream MIT heade
   Copyright © 2015-2017 Samsung Electronics Co., Ltd; Copyright © 2015-2017 Red Hat Inc.
 - `xdg-decoration-unstable-v1`: Copyright © 2018 Simon Ser
 - `cursor-shape-v1`: Copyright 2018 The Chromium Authors; Copyright 2023 Simon Ser
+- `viewporter`: Copyright © 2013-2016 Collabora, Ltd.
+- `fractional-scale-v1`: Copyright © 2022 Kenny Levinsen
 - Licensed under the MIT License (text below)
 - Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
 
@@ -647,7 +652,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ========================================================================
 Text SHA256: b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021
 Covers:
-  Blood 0.0.26: LICENSES/MIT-blood.txt
+  Blood 0.0.30: LICENSES/MIT-blood.txt
 
 MIT License
 
@@ -675,7 +680,7 @@ SOFTWARE.
 ========================================================================
 Text SHA256: b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57
 Covers:
-  Lucide 1.96.0: LICENSES/ISC-lucide.txt
+  Lucide 1.98.0: LICENSES/ISC-lucide.txt
 
 ISC License
 
@@ -753,7 +758,7 @@ SOFTWARE.
 ========================================================================
 Text SHA256: e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96
 Covers:
-  Blood 0.0.26: LICENSES/UNICODE-LICENSE.txt
+  Blood 0.0.30: LICENSES/UNICODE-LICENSE.txt
 
 UNICODE LICENSE V3
 

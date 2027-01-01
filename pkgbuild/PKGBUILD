@@ -21,7 +21,7 @@ depends=(
   'zenity'
   'xdg-utils'
 )
-# Blood v0.0.26 (~/.blood/bin/blood) is provided by the user's toolchain setup;
+# Blood v0.0.30 (~/.blood/bin/blood) is provided by the user's toolchain setup;
 # ./bin/install builds and installs pkgbuild/wgpu-native if wgpu-native>=29 is missing.
 makedepends=('clang' 'git')
 # Keeps makepkg's LTO flags away from the build, and skips a debug package nobody installs.

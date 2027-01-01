@@ -1,8 +1,6 @@
 # Companion Arch package for upstream gfx-rs/wgpu-native v29, required by Blood's pkg/ui
 # on Linux. Built and installed automatically by ./bin/install when wgpu-native>=29 is absent.
-# WORKAROUND(anomalyco/blood#5959): also satisfies Blood v0.0.26 external-package header
-# confinement under /usr/include. Re-check if Arch packages wgpu-native in extra or Blood
-# bundles/links it natively.
+# Re-check if Arch packages wgpu-native>=29 in extra or Blood bundles/links it natively.
 pkgname=wgpu-native-bin
 pkgver=29.0.1.1
 pkgrel=1

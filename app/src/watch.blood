@@ -10,7 +10,7 @@ pub linear struct FolderWatcher {
     priv armed_ids: Vec<(str, u64, u64)>
 }
 
-pub fn FolderWatcher.open(move folders: Vec<str>, parents: bool) -> FolderWatcher needs { std.sys.Fs } {
+pub fn FolderWatcher.open(move folders: Vec<str>, parents: bool) -> FolderWatcher needs { std.os.Libc, std.sys.Fs } {
     let cfg = watch.Config {
         ignore: [".~*"]
         coalesce_ms: 40u64
@@ -31,21 +31,21 @@ pub fn FolderWatcher.open(move folders: Vec<str>, parents: bool) -> FolderWatche
     move fw
 }
 
-pub fn FolderWatcher.close(move fw: FolderWatcher) needs { std.sys.Fs } {
+pub fn FolderWatcher.close(move fw: FolderWatcher) needs { std.os.Libc, std.sys.Fs } {
     let FolderWatcher { inner, .. } = move fw
     if move inner is .Some(w) {
         watch.Watch.close(move w)
     }
 }
 
-priv fn FolderWatcher.set_inner(mut fw: FolderWatcher, move next: Option<watch.Watch>) needs { std.sys.Fs } {
+priv fn FolderWatcher.set_inner(mut fw: FolderWatcher, move next: Option<watch.Watch>) needs { std.os.Libc, std.sys.Fs } {
     let old = std.mem.replace(mut fw.inner, move next)
     if move old is .Some(prev) {
         watch.Watch.close(move prev)
     }
 }
 
-pub fn FolderWatcher.arm(mut fw: FolderWatcher) needs { std.sys.Fs } {
+pub fn FolderWatcher.arm(mut fw: FolderWatcher) needs { std.os.Libc, std.sys.Fs } {
     let mut_watch = std.mem.replace(mut fw.inner, Option.None)
     let .Some(w) = move mut_watch else { return }
     let wanted: Vec<(str, u64, u64)> = []
